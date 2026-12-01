@@ -13,6 +13,7 @@ Instala solo los que uses — cada uno vive en su propia página de la intranet 
 | **QR Pedidos SGP** | `.../sgp/item/*` | Genera un QR (SVG) con los datos del pedido (RUT, cotización, OTST, remisión, factura), descargable en SVG/PNG. | [Instalar](https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/qr-pedidos-sgp.user.js) |
 | **QR Órdenes de Trabajo** | `.../stecnico/item/*` | Genera un QR con el ID de la OT, fecha, NIT/cliente y correo de contacto; incluye versión lista para imprimir. | [Instalar](https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/qr-ordenes-trabajo.user.js) |
 | **WhatsApp Pre-Ingreso** | `.../stecnico/pre_ingreso/item/*` | Detecta el/los celular(es) del contacto y muestra botones de WhatsApp con un mensaje predeterminado. | [Instalar](https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/whatsapp-preingreso.user.js) |
+| **Validar Contacto del Pre-Ingreso** | `.../stecnico/pre_ingreso/item/*/ingresar_st` | Compara el contacto del pre-ingreso (nombre, email, teléfono, ciudad) con los contactos de Manager del mismo NIT y con lo que se escribe en el formulario: sugiere la sucursal de la misma ciudad, avisa si el contacto ya existe (para no duplicarlo) y marca en rojo/amarillo errores de digitación y formatos inválidos. Nunca envía el formulario. | [Instalar](https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/validar-preingreso.user.js) |
 | **WhatsApp OT** | `.../stecnico/item/*` | Igual que el anterior pero para la página de la OT. | [Instalar](https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/whatsapp-ot.user.js) |
 | **Lineamientos del Cliente** | `.../stecnico/item/N` (solo "Ver Detalle") | Detecta el NIT del cliente y muestra sus lineamientos especiales (por categoría) debajo de la tarjeta de Estado, leídos desde Google Sheets. | [Instalar](https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/lineamientos-cliente.user.js) |
 | **Autocompletar Cotización SGV** | `.../sgv/ingresos/cotizaciones/crear` | Llena Fecha Primer Seguimiento (+2 días hábiles) y Fecha Cierre (+2 meses, ajustada a día hábil) — ninguna de las dos pasa del último día hábil del año, porque los precios solo rigen hasta el 31 de diciembre (desde el 2 de enero aplican los nuevos); agrega el comentario de la OTST relacionada si aplica, y completa "Información de Aplicación" con un texto por defecto. Solo llena campos vacíos. | [Instalar](https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/cotizacion-sgv.user.js) |
@@ -414,6 +415,27 @@ Desde v1.1.0, el mismo script también cambia el texto de un par de etiquetas de
 - "Última Atención Aplicaciones Cliente" → **"Ultima visita IA"**
 
 Esto es puramente visual (solo cambia lo que se ve en el navegador de quien tenga el script instalado; no renombra nada en la base de datos ni en reportes). Para agregar o cambiar un renombre, edita el objeto `RENOMBRES_ETIQUETAS` en `lineamientos-cliente.user.js` (clave = texto exacto actual de la etiqueta, valor = texto nuevo) y sube el `@version`.
+
+## Validar Contacto del Pre-Ingreso
+
+En **"Ingresar Pre-Ingreso a ST"** aparece un panel **🔎 Validación del contacto del pre-ingreso** justo encima de "Datos del Cliente". Sirve para no ingresar un correo o teléfono mal escrito, ni crear un contacto que ya existe.
+
+### De dónde saca los datos
+
+- **Pre-ingreso:** la tabla "Datos del Pre-Ingreso" (NIT, Contacto Nombre/Email/Teléfono, Ciudad y Emails adicionales).
+- **Manager:** apenas abre la página consulta el NIT con la misma búsqueda que usa el botón "Seleccionar Cliente" (`basefunctions/listaClientesxRutRazsoc`). Esa respuesta trae todas las sucursales del NIT con sus contactos, así que no hay que esperar a buscar el NIT a mano. Del resultado solo se usan nombre, email, teléfono y ciudad; nada se guarda.
+
+### Qué muestra
+
+1. **Sucursales del NIT**, con la de la misma ciudad del pre-ingreso marcada en verde. El botón **Seleccionar** hace la misma búsqueda que la intranet y llena "Datos del Cliente".
+2. **Si el contacto ya existe** en Manager (mismo email o teléfono): en qué sucursal, con qué nombre y qué datos difieren, con un botón **Usar este contacto**. Si no existe, el botón **Llenar campos vacíos con el pre-ingreso** copia nombre, apellido, email y teléfono (revisa cómo quedó partido nombre/apellido; Saludo y Cargo se eligen a mano).
+3. **Parecidos** ("¿Es el mismo?"): contactos con el mismo usuario de correo y otro dominio (`.co` / `.com`), un email o teléfono a 1–2 caracteres de distancia, o el mismo nombre.
+4. **En vivo**, mientras se elige o escribe el contacto, cada campo queda marcado:
+   - ✅ verde: coincide con el pre-ingreso.
+   - ⚠️ amarillo: distinto, vacío, o teléfono con formato raro (fijo sin indicativo 60X, número que no es celular).
+   - ⛔ rojo: posible error de digitación (casi igual al pre-ingreso), dominio mal escrito (`gmial.com`, `.con`…), dominio parecido pero distinto al del cliente, formato de email inválido, o crear como nuevo un contacto que ya existe en la misma sucursal.
+   - También revisa el formato de los "E-mails del cliente para copia de notificaciones".
+5. **Al dar "Ingresar a ST"** con algo en rojo, pregunta si quieres ingresar de todas formas. Si aceptas, la intranet sigue normal; el script nunca envía el formulario por sí mismo.
 
 ## Guardar Contacto en Google Contacts (Apps Script + userscript)
 
