@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Cola de Llamadas Sync - Hanna Colombia
 // @namespace    https://intranet.hannacolombia.com/
-// @version      0.6.0
-// @description  Conecta la intranet con la app de Servicio Técnico (módulo Llamadas). En el Libro de Trabajo: envía la lista "Esperando Llamada Seguimiento Diagnóstico" (y la relee cada 10 min con cualquier pestaña de la intranet abierta). En el formulario "Llamada de Seguimiento Diagnóstico": fecha sugerida con la carga real del equipo, calendario con festivos, mensajes rápidos compartidos, avisos de prioritaria y de quién está llamando, llamada agrupada por cliente, avisos de la cotización en SGV (cerrada o con seguimiento del asesor), resultado de la llamada al reprogramar (contestó, no contesta, buzón o gestionado por otro; con aviso de intentos seguidos sin respuesta y reintento al siguiente día hábil) y registro de la llamada en la bitácora al dar Continuar. Lee las «Acciones sobre cotización en SGV» de cada OTST (al abrirla y en segundo plano). Nunca presiona Continuar por ti (salvo el cierre automático del grupo, si lo activas en la app). En el reporte "Facturación Servicio Técnico In-situ": envía la facturación del mes a Indicadores (y la relee cada 15 min).
+// @version      0.7.0
+// @description  Conecta la intranet con la app de Servicio Técnico (módulo Llamadas). En el Libro de Trabajo: envía la lista "Esperando Llamada Seguimiento Diagnóstico" (y la relee cada 10 min con cualquier pestaña de la intranet abierta). En el formulario "Llamada de Seguimiento Diagnóstico": fecha sugerida con la carga real del equipo, calendario con festivos, mensajes rápidos compartidos, avisos de prioritaria y de quién está llamando, llamada agrupada por cliente, avisos de la cotización en SGV (cerrada o con seguimiento del asesor), resultado de la llamada al reprogramar (contestó, no contesta, buzón o gestionado por otro; con aviso de intentos seguidos sin respuesta y reintento al siguiente día hábil) y registro de la llamada en la bitácora al dar Continuar. Lee las «Acciones sobre cotización en SGV» de cada OTST (al abrirla y en segundo plano). Módulo Diagnósticos: cada 10 min lee la lista de OTST en «Diagnóstico» y «Regularización de Morosidad» (deja el filtro de la lista como estaba) y las fichas de esas OTST (equipos y fecha real del diagnóstico). Nunca presiona Continuar por ti (salvo el cierre automático del grupo, si lo activas en la app). En el reporte "Facturación Servicio Técnico In-situ": envía la facturación del mes a Indicadores (y la relee cada 15 min).
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/*
 // @grant        GM_xmlhttpRequest
@@ -29,8 +29,9 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.6.0';
+  const VERSION = '0.7.0';
   const ENDPOINT = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/llamadas-sync';
+  const ENDPOINT_DIAG = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/diagnosticos-sync';
   const URL_LIBRO = '/stecnico/libro_trabajo';
   const ES_LIBRO = location.pathname.startsWith(URL_LIBRO);
   const ES_LLAMADA = /^\/stecnico\/item\/\d+\/diagnosiscall/.test(location.pathname);
@@ -50,6 +51,12 @@
     sgvUltima: 'hll_sgv_ultima',      // última lectura de SGV en segundo plano
     sgvBloqueo: 'hll_sgv_bloqueo',    // una sola pestaña lee SGV a la vez
     sgvEstado: 'hll_sgv_estado',      // resultado de la última lectura de SGV (indicador en el Libro)
+    diagUltima: 'hll_diag_ultima',    // última lectura de la cola de Diagnóstico
+    diagBloqueo: 'hll_diag_bloqueo',  // una sola pestaña lee la cola de Diagnóstico a la vez
+    diagEstado: 'hll_diag_estado',
+    fichasUltima: 'hll_fichas_ultima', // fichas de OTST del módulo Diagnósticos
+    fichasBloqueo: 'hll_fichas_bloqueo',
+    fichasEstado: 'hll_fichas_estado',
   };
 
   // ─────────────────────────────────────────────
@@ -287,11 +294,12 @@
     const minDe = (x) => Math.max(0, Math.round((Date.now() - x.ts) / 60000));
     const hace = e ? minDe(e) : 0;
     const s = GM_getValue(G.sgvEstado, null);
+    const linea = (x) => (x ? `\n${x.ok ? '✓' : '⚠'} ${x.texto}${minDe(x) ? ` · hace ${minDe(x)} min` : ''}` : '');
     el.style.whiteSpace = 'pre-line';
     el.textContent = !token ? '☎ Llamadas: falta el token (menú de Tampermonkey)'
       : (!e ? '☎ Llamadas: enviando…'
         : `☎ ${e.ok ? '✓' : '⚠'} ${e.texto}${hace ? ` · hace ${hace} min` : ''}`)
-        + (s ? `\n${s.ok ? '✓' : '⚠'} ${s.texto}${minDe(s) ? ` · hace ${minDe(s)} min` : ''}` : '');
+        + linea(s) + linea(GM_getValue(G.diagEstado, null)) + linea(GM_getValue(G.fichasEstado, null));
   }
 
   async function enviarEstaPagina(forzar = false) {
@@ -417,6 +425,228 @@
       GM_setValue(G.sgvBloqueo, 0);
     }
   }
+
+  // ═════════════════════════════════════════════
+  // Módulo Diagnósticos (docs/diagnosticos-tiempo-real.md)
+  // Cola: la lista /stecnico filtrada en «Diagnóstico» (100) y «Regularización de
+  // Morosidad» (150). El filtro de esa lista se guarda en la sesión de la intranet,
+  // así que se lee el filtro actual, se cambia, se leen todas las páginas y al final
+  // se deja como estaba. La paginación de la intranet no es estable (OTST creadas a la
+  // misma hora se repiten o se saltan entre páginas): si faltan OTST frente al total
+  // que declara la lista, se vuelve a leer por técnico.
+  // Fichas: equipos y «Acciones sobre la Orden de Trabajo» de cada OTST, de a 20.
+  // ═════════════════════════════════════════════
+  const DIAG_CADA_MS = 10 * 60 * 1000;
+  const DIAG_BLOQUEO_MS = 3 * 60 * 1000;
+  const FICHAS_POR_VUELTA = 20;
+  const ESTADOS_DIAG = [['100', 'diagnostico'], ['150', 'moroso']];
+
+  function tablaStecnico(doc) {
+    return [...doc.querySelectorAll('table')].find((t) => !t.classList.contains('sticky-header')
+      && /t[eé]cnico asignado/i.test((t.tHead || t).textContent) && /creaci[oó]n/i.test((t.tHead || t).textContent));
+  }
+
+  // [{ otst, cliente, tecnico, creacion, garantia, semaforo }]
+  function leerListaStecnico(doc) {
+    const t = tablaStecnico(doc);
+    if (!t) {
+      // Lista vacía: la página trae el filtro pero no la tabla
+      if (doc.querySelector('#edit-stecnico-list-estado')) return [];
+      throw new Error('no se encontró la lista de OTST (¿se cerró la sesión de la intranet?)');
+    }
+    const cab = [...((t.tHead && t.tHead.rows[0]) || t.rows[0]).cells].map((c) => norm(c.textContent));
+    const col = (re) => cab.findIndex((x) => re.test(x));
+    const i = { otst: col(/^otst/), estado: col(/^estado/), creacion: col(/^creaci/), cliente: col(/^cliente/), tecnico: col(/t[eé]cnico/), garantia: col(/garant/) };
+    if (i.otst < 0 || i.tecnico < 0) throw new Error('la lista de OTST no tiene OTST o Técnico (¿cambió la intranet?)');
+    const filas = t.tBodies.length ? [...t.tBodies].flatMap((b) => [...b.rows]) : [...t.rows].slice(1);
+    return filas.map((r) => {
+      const tx = (k) => (i[k] >= 0 && r.cells[i[k]] ? limpio(r.cells[i[k]].textContent) : '');
+      const otst = tx('otst');
+      if (!/^\d+$/.test(otst)) return null;
+      const f = parsear(tx('creacion'));
+      const sem = i.estado >= 0 && r.cells[i.estado] ? r.cells[i.estado].querySelector('[class*="semaforo_"]') : null;
+      return {
+        otst, cliente: tx('cliente'), tecnico: tx('tecnico'), creacion: f ? clave(f) : null,
+        garantia: /^s[ií]/i.test(tx('garantia')),
+        semaforo: sem ? ((sem.className.match(/semaforo_(\w+)/) || [])[1] || '') : '',
+      };
+    }).filter(Boolean);
+  }
+
+  function ultimaPagina(doc) {
+    const hrefs = [...doc.querySelectorAll('.pager a')].map((a) => a.getAttribute('href') || '');
+    return hrefs.reduce((m, h) => Math.max(m, +((h.match(/[?&]page=(\d+)/) || [])[1] || 0)), 0);
+  }
+
+  const aDoc = async (r) => new DOMParser().parseFromString(await r.text(), 'text/html');
+
+  async function formularioStecnico() {
+    const doc = await aDoc(await fetch('/stecnico', { credentials: 'same-origin' }));
+    const f = doc.getElementById('stecnico-list') || [...doc.forms].find((x) => /stecnico_list/.test(x.innerHTML));
+    if (!f) throw new Error('no se encontró el filtro de la lista de OTST (¿se cerró la sesión de la intranet?)');
+    const valores = new URLSearchParams(new FormData(f));
+    valores.set('op', 'Filtrar');
+    const tecnicos = {};
+    const sel = f.querySelector('[name="stecnico_list_tecnico_id_usuario"]');
+    if (sel) [...sel.options].forEach((o) => { if (o.value !== 'all') tecnicos[norm(o.textContent)] = o.value; });
+    return { valores, tecnicos };
+  }
+
+  const postStecnico = async (params) =>
+    aDoc(await fetch('/stecnico', { method: 'POST', body: params, credentials: 'same-origin' }));
+
+  // Lee todas las páginas de un filtro. total = lo que declara la lista (páginas × tamaño)
+  async function leerFiltro(valores, estado, tecnico = 'all') {
+    const p = new URLSearchParams(valores);
+    p.set('stecnico_list_estado', estado);
+    p.set('stecnico_list_tecnico_id_usuario', tecnico);
+    p.set('stecnico_list_searchtext', '');
+    const doc = await postStecnico(p);
+    if (doc.querySelector('#edit-stecnico-list-estado') && doc.querySelector('#edit-stecnico-list-estado').value !== estado) {
+      throw new Error('la intranet no aplicó el filtro de estado');
+    }
+    const primera = leerListaStecnico(doc);
+    const ultima = ultimaPagina(doc);
+    let filas = primera;
+    let enUltima = primera.length;
+    for (let pg = 1; pg <= ultima; pg++) {
+      const pag = leerListaStecnico(await aDoc(await fetch(`/stecnico?page=${pg}`, { credentials: 'same-origin' })));
+      filas = filas.concat(pag);
+      enUltima = pag.length;
+    }
+    return { filas, total: ultima ? ultima * primera.length + enUltima : primera.length };
+  }
+
+  // { filas: [... con estado], completa, vacia, resumen }
+  async function leerColaDiagnostico() {
+    const { valores, tecnicos } = await formularioStecnico();
+    const filas = [];
+    let completa = true;
+    const resumen = {};
+    try {
+      for (const [codigo, estado] of ESTADOS_DIAG) {
+        const r = await leerFiltro(valores, codigo);
+        const vistas = new Map(r.filas.map((f) => [f.otst, f]));
+        if (vistas.size < r.total) {
+          // Faltan OTST por la paginación: por técnico las listas son cortas y salen completas
+          const ids = [...new Set(r.filas.map((f) => tecnicos[norm(f.tecnico)]).filter(Boolean))];
+          for (const id of ids) {
+            const rt = await leerFiltro(valores, codigo, id);
+            rt.filas.forEach((f) => vistas.set(f.otst, f));
+          }
+        }
+        if (vistas.size < r.total) completa = false;
+        resumen[estado] = vistas.size;
+        vistas.forEach((f) => filas.push({ ...f, estado }));
+      }
+    } finally {
+      // El filtro de la lista vuelve a quedar como lo tenía la persona
+      try { await postStecnico(valores); } catch (e) { /* se intenta de nuevo en la próxima lectura */ }
+    }
+    return { filas, completa, vacia: !filas.length, resumen };
+  }
+
+  const guardarDiagEstado = (e) => { GM_setValue(G.diagEstado, { ...e, ts: Date.now() }); pintar(); };
+
+  async function quizasLeerDiagnosticos(forzar = false, forzarEnvio = false) {
+    if (!GM_getValue(G.token, '')) return;
+    const ahora = Date.now();
+    if (!forzar && ahora - GM_getValue(G.diagUltima, 0) < DIAG_CADA_MS) return;
+    if (ahora - GM_getValue(G.diagBloqueo, 0) < DIAG_BLOQUEO_MS) return;
+    GM_setValue(G.diagBloqueo, ahora);
+    GM_setValue(G.diagUltima, ahora);
+    try {
+      const { filas, completa, vacia, resumen } = await leerColaDiagnostico();
+      let r;
+      try {
+        r = await enviar({ accion: 'cola', filas, completa, vacia, forzar: forzarEnvio, version: VERSION }, ENDPOINT_DIAG);
+      } catch (e) {
+        if (e.rechazada) {
+          guardarDiagEstado({ ok: false, texto: `Diagnóstico: lectura rechazada (${e.message}). Si es correcto, usa «Diagnósticos: forzar envío».` });
+          return;
+        }
+        throw e;
+      }
+      guardarDiagEstado({
+        ok: true,
+        texto: `Diagnóstico: ${resumen.diagnostico || 0} en cola · ${resumen.moroso || 0} morosos`
+          + (completa ? ` (+${r.entraron} / −${r.salieron})` : ' · lectura parcial (faltaron OTST de la paginación)'),
+      });
+      setTimeout(() => quizasLeerFichasDiag(true), 3000);
+    } catch (e) {
+      guardarDiagEstado({ ok: false, texto: `Diagnóstico: ${e.message}` });
+    } finally {
+      GM_setValue(G.diagBloqueo, 0);
+    }
+  }
+
+  // { otst, tecnico_responsable, equipos: [{ codigo, descripcion, serie }], acciones: [{ fecha, tipo, usuario }] }
+  function leerFichaDiag(doc, otst) {
+    const titulo = `${doc.title} ${doc.querySelector('h1') ? doc.querySelector('h1').textContent : ''}`;
+    if (!new RegExp(`OTST\\s*${otst}\\b`).test(titulo)) throw new Error('no se encontró la OTST (¿se cerró la sesión de la intranet?)');
+    const cabecera = (t) => [...((t.tHead && t.tHead.rows[0]) || t.rows[0] || { cells: [] }).cells].map((c) => norm(c.textContent));
+    const cuerpo = (t) => (t.tBodies.length ? [...t.tBodies].flatMap((b) => [...b.rows]) : [...t.rows].slice(1));
+
+    const tEq = [...doc.querySelectorAll('table')].find((t) => /^codigo$|^código$/.test(cabecera(t)[0] || ''));
+    let equipos = [];
+    if (tEq) {
+      const cab = cabecera(tEq);
+      const i = { codigo: 0, descripcion: cab.findIndex((x) => /^descrip/.test(x)), serie: cab.findIndex((x) => /^serie/.test(x)) };
+      equipos = cuerpo(tEq).map((r) => {
+        const tx = (k) => (i[k] >= 0 && r.cells[i[k]] ? limpio(r.cells[i[k]].textContent) : '');
+        return { codigo: tx('codigo'), descripcion: tx('descripcion'), serie: tx('serie') };
+      }).filter((e) => e.codigo);
+    }
+
+    const filaTec = [...doc.querySelectorAll('tr')].find((r) => r.cells[0] && /t[eé]cnico responsable/i.test(r.cells[0].textContent));
+    const tecnico_responsable = filaTec && filaTec.cells[1] ? limpio(filaTec.cells[1].textContent) : '';
+
+    const tAcc = doc.querySelector('table.advance_table_otst')
+      || [...doc.querySelectorAll('table')].find((t) => { const c = cabecera(t); return c.includes('acción') && c.some((x) => /^informaci/.test(x)); });
+    if (!tAcc) throw new Error('la ficha no tiene «Acciones sobre la Orden de Trabajo» (¿cambió la intranet?)');
+    const cab = cabecera(tAcc);
+    const ia = { fecha: cab.findIndex((x) => /^fecha/.test(x)), tipo: cab.findIndex((x) => /^acci/.test(x)), usuario: cab.findIndex((x) => /^usuario/.test(x)) };
+    const acciones = cuerpo(tAcc).map((r) => {
+      const tx = (k) => (ia[k] >= 0 && r.cells[ia[k]] ? limpio(r.cells[ia[k]].textContent) : '');
+      return { fecha: fechaHoraIso(tx('fecha')), tipo: tx('tipo'), usuario: tx('usuario') };
+    }).filter((a) => a.fecha || a.tipo);
+    return { otst, tecnico_responsable, equipos, acciones };
+  }
+
+  const enviarFichas = (lecturas) => enviar({ accion: 'fichas', lecturas }, ENDPOINT_DIAG);
+
+  async function quizasLeerFichasDiag(forzar = false) {
+    if (!GM_getValue(G.token, '')) return;
+    const ahora = Date.now();
+    if (!forzar && ahora - GM_getValue(G.fichasUltima, 0) < DIAG_CADA_MS) return;
+    if (ahora - GM_getValue(G.fichasBloqueo, 0) < SGV_BLOQUEO_MS) return;
+    GM_setValue(G.fichasBloqueo, ahora);
+    GM_setValue(G.fichasUltima, ahora);
+    try {
+      const { otsts } = await enviar({ accion: 'fichas_pendientes', limite: FICHAS_POR_VUELTA }, ENDPOINT_DIAG);
+      const ids = (otsts || []).map(String).filter((o) => /^\d+$/.test(o));
+      if (!ids.length) { guardarFichasEstado({ ok: true, texto: 'Fichas de diagnóstico al día' }); return; }
+      const lecturas = [];
+      let fallo = '';
+      for (const o of ids) {
+        try {
+          const doc = await aDoc(await fetch(`/stecnico/item/${o}`, { credentials: 'same-origin' }));
+          lecturas.push(leerFichaDiag(doc, o));
+        } catch (e) {
+          fallo = `OTST ${o}: ${e.message}`;
+          if (/sesión/.test(e.message)) break;
+        }
+        await espera(SGV_PAUSA_MS);
+      }
+      if (lecturas.length) await enviarFichas(lecturas);
+      guardarFichasEstado({ ok: !!lecturas.length || !fallo, texto: `Fichas: ${lecturas.length} de ${ids.length} leídas${fallo ? ` · ⚠ ${fallo}` : ''}` });
+    } catch (e) {
+      guardarFichasEstado({ ok: false, texto: `Fichas: ${e.message}` });
+    } finally {
+      GM_setValue(G.fichasBloqueo, 0);
+    }
+  }
+  const guardarFichasEstado = (e) => { GM_setValue(G.fichasEstado, { ...e, ts: Date.now() }); pintar(); };
 
   // ═════════════════════════════════════════════
   // Registro de llamadas (bitácora)
@@ -1696,6 +1926,17 @@
     quizasLeerSgv(true);
   });
 
+  GM_registerMenuCommand('Diagnósticos: leer ahora la cola y las fichas', () => {
+    GM_setValue(G.diagBloqueo, 0);
+    quizasLeerDiagnosticos(true);
+  });
+
+  GM_registerMenuCommand('Diagnósticos: forzar envío (la cola sí bajó)', () => {
+    if (!confirm('Se leerá la lista de Diagnóstico y se enviará aunque haya bajado de golpe. Las OTST que no estén se marcarán como salidas. ¿Continuar?')) return;
+    GM_setValue(G.diagBloqueo, 0);
+    quizasLeerDiagnosticos(true, true);
+  });
+
   // Para cuando la cola sí bajó de golpe (p. ej. cierre masivo) y el servidor rechazó la lectura
   GM_registerMenuCommand('Forzar envío (la cola sí bajó)', () => {
     if (!ES_LIBRO) { alert('Abre el Libro de Trabajo con Modo «Todos los items» y vuelve a usar esta opción.'); return; }
@@ -1729,6 +1970,8 @@
   // Al abrir la OTST, su tabla de SGV va a la app al instante
   if (ES_ITEM && GM_getValue(G.token, '')) {
     try { enviarSgv([leerSgv(document, otstActual())]).catch(() => { /* lo relee el segundo plano */ }); } catch (e) { /* no es la página esperada */ }
+    // y su ficha al módulo Diagnósticos (la app la ignora si la OTST no está en su cola)
+    try { enviarFichas([leerFichaDiag(document, otstActual())]).catch(() => { /* lo relee el segundo plano */ }); } catch (e) { /* no es la página esperada */ }
   }
 
   if (ES_LIBRO && GM_getValue(G.token, '')) {
@@ -1742,5 +1985,10 @@
   else setTimeout(quizasLeerFacturacion, 20000); // no compite con la lectura del Libro al cargar
   pintarFact();
   setTimeout(quizasLeerSgv, 45000); // después de la cola y la facturación
-  setInterval(() => { quizasReleer(); pintar(); enviarPendientes(); pintarAvisoGrupo(); quizasLeerFacturacion(); pintarFact(); quizasLeerSgv(); }, REVISAR_MS);
+  setTimeout(quizasLeerDiagnosticos, 30000);
+  setTimeout(quizasLeerFichasDiag, 75000);
+  setInterval(() => {
+    quizasReleer(); pintar(); enviarPendientes(); pintarAvisoGrupo(); quizasLeerFacturacion(); pintarFact(); quizasLeerSgv();
+    quizasLeerDiagnosticos(); quizasLeerFichasDiag();
+  }, REVISAR_MS);
 })();
