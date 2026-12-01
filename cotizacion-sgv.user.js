@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Autocompletar Cotización SGV - Hanna Colombia
 // @namespace    https://intranet.hannacolombia.com/
-// @version      1.0.0
-// @description  En "Crear Cotización" (SGV): llena "Fecha Primer Seguimiento" (hoy + 2 días hábiles), "Fecha Cierre" (hoy + 2 meses, ajustada a día hábil si cae fin de semana), el comentario "Cotización relacionada a la OTST ..." si el campo OTST tiene un valor, y los campos de "Información de Aplicación" con un texto por defecto. Solo llena campos VACÍOS, nunca pisa lo que ya hayas escrito.
+// @version      1.1.0
+// @description  En "Crear Cotización" (SGV): llena "Fecha Primer Seguimiento" (hoy + 2 días hábiles), "Fecha Cierre" (hoy + 2 meses, ajustada a día hábil si cae fin de semana); ninguna fecha pasa del último día hábil del año (los precios solo rigen hasta el 31 de diciembre), el comentario "Cotización relacionada a la OTST ..." si el campo OTST tiene un valor, y los campos de "Información de Aplicación" con un texto por defecto. Solo llena campos VACÍOS, nunca pisa lo que ya hayas escrito.
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/sgv/ingresos/cotizaciones/crear*
 // @grant        none
@@ -62,6 +62,26 @@
       resultado.setDate(resultado.getDate() + 1);
     }
     return resultado;
+  }
+
+  // Los precios del portafolio solo están vigentes hasta el 31 de
+  // diciembre de cada año (desde el 2 de enero rigen precios nuevos y los
+  // del año anterior no se mantienen). Por eso ninguna fecha de la
+  // cotización puede pasar del último día hábil del año en curso: si el
+  // 31 de diciembre cae sábado o domingo, se retrocede al viernes.
+  // Aplica a cualquier año (se calcula con el año de "hoy").
+  function ultimoDiaHabilDelAnio(hoy) {
+    const resultado = new Date(hoy.getFullYear(), 11, 31, hoy.getHours(), hoy.getMinutes());
+    while (esFinDeSemana(resultado)) {
+      resultado.setDate(resultado.getDate() - 1);
+    }
+    // Caso borde: cotización creada un fin de semana después de ese
+    // último día hábil (ej. sábado 31/12). No se pone una fecha pasada.
+    return resultado < hoy ? new Date(hoy.getTime()) : resultado;
+  }
+
+  function limitarAlTope(fecha, tope) {
+    return fecha > tope ? new Date(tope.getTime()) : fecha;
   }
 
   // El sitio muestra las fechas como "05/10/2026" (DD/MM/AAAA, ver el
@@ -144,19 +164,22 @@
   // ─────────────────────────────────────────────
   function procesar() {
     const hoy = new Date();
+    const tope = ultimoDiaHabilDelAnio(hoy);
 
-    // Fecha Primer Seguimiento = hoy + 2 días hábiles
+    // Fecha Primer Seguimiento = hoy + 2 días hábiles, sin pasar del
+    // último día hábil del año (vigencia de precios).
     const campoSeguimiento = document.querySelector('input[name="fecha_seguimiento[date]"]');
     if (campoSeguimiento && !campoSeguimiento.dataset.hannaAuto) {
       campoSeguimiento.dataset.hannaAuto = '1';
-      llenarSiVacio(campoSeguimiento, formatearFecha(sumarDiasHabiles(hoy, 2)));
+      llenarSiVacio(campoSeguimiento, formatearFecha(limitarAlTope(sumarDiasHabiles(hoy, 2), tope)));
     }
 
-    // Fecha Cierre = hoy + 2 meses, ajustada a día hábil si cae fin de semana
+    // Fecha Cierre = hoy + 2 meses, ajustada a día hábil si cae fin de
+    // semana, y nunca después del último día hábil del año.
     const campoCierre = document.querySelector('input[name="fecha_cierre[date]"]');
     if (campoCierre && !campoCierre.dataset.hannaAuto) {
       campoCierre.dataset.hannaAuto = '1';
-      const fechaCierre = ajustarASiguienteDiaHabil(sumarMeses(hoy, 2));
+      const fechaCierre = limitarAlTope(ajustarASiguienteDiaHabil(sumarMeses(hoy, 2)), tope);
       llenarSiVacio(campoCierre, formatearFecha(fechaCierre));
     }
 
