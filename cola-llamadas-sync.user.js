@@ -1,7 +1,6 @@
 // ==UserScript==
 // @name         Cola de Llamadas Sync - Hanna Colombia
 // @namespace    https://intranet.hannacolombia.com/
-// @version      0.7.0
 // @version      0.7.1
 // @description  Conecta la intranet con la app de Servicio Técnico (módulo Llamadas). En el Libro de Trabajo: envía la lista "Esperando Llamada Seguimiento Diagnóstico" (y la relee cada 10 min con cualquier pestaña de la intranet abierta). En el formulario "Llamada de Seguimiento Diagnóstico": fecha sugerida con la carga real del equipo, calendario con festivos, mensajes rápidos compartidos, avisos de prioritaria y de quién está llamando, llamada agrupada por cliente, avisos de la cotización en SGV (cerrada o con seguimiento del asesor), resultado de la llamada al reprogramar (contestó, no contesta, buzón o gestionado por otro; con aviso de intentos seguidos sin respuesta y reintento al siguiente día hábil) y registro de la llamada en la bitácora al dar Continuar. Lee las «Acciones sobre cotización en SGV» de cada OTST (al abrirla y en segundo plano). Módulo Diagnósticos: cada 10 min lee la lista de OTST en «Diagnóstico» y «Regularización de Morosidad» (deja el filtro de la lista como estaba) y las fichas de esas OTST (equipos y fecha real del diagnóstico). Nunca presiona Continuar por ti (salvo el cierre automático del grupo, si lo activas en la app). En el reporte "Facturación Servicio Técnico In-situ": envía la facturación del mes a Indicadores (y la relee cada 15 min).
 // @author       Servicio Técnico Hanna Colombia
@@ -30,7 +29,6 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.7.0';
   const VERSION = '0.7.1';
   const ENDPOINT = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/llamadas-sync';
   const ENDPOINT_DIAG = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/diagnosticos-sync';
@@ -495,7 +493,6 @@
   }
 
   async function formularioStecnico() {
-    const doc = await aDoc(await fetch('/stecnico', { credentials: 'same-origin' }));
     const doc = await aDoc(await pedirIntranet('/stecnico'));
     const f = doc.getElementById('stecnico-list') || [...doc.forms].find((x) => /stecnico_list/.test(x.innerHTML));
     if (!f) throw new Error('no se encontró el filtro de la lista de OTST (¿se cerró la sesión de la intranet?)');
@@ -508,7 +505,6 @@
   }
 
   const postStecnico = async (params) =>
-    aDoc(await fetch('/stecnico', { method: 'POST', body: params, credentials: 'same-origin' }));
     aDoc(await pedirIntranet('/stecnico', { method: 'POST', body: params }));
 
   // Campos del filtro (sin form_build_id ni token, que cambian en cada página)
@@ -531,7 +527,6 @@
     let filas = primera;
     let enUltima = primera.length;
     for (let pg = 1; pg <= ultima; pg++) {
-      const pag = leerListaStecnico(await aDoc(await fetch(`/stecnico?page=${pg}`, { credentials: 'same-origin' })));
       const pag = leerListaStecnico(await aDoc(await pedirIntranet(`/stecnico?page=${pg}`)));
       filas = filas.concat(pag);
       enUltima = pag.length;
@@ -568,7 +563,6 @@
       }
     } finally {
       // El filtro de la lista vuelve a quedar como lo tenía la persona
-      try { await postStecnico(valores); } catch (e) { /* se intenta de nuevo en la próxima lectura */ }
       try {
         await postStecnico(valores);
         GM_setValue(G.diagFiltro, null);
@@ -617,7 +611,6 @@
       });
       setTimeout(() => quizasLeerFichasDiag(true), 3000);
     } catch (e) {
-      guardarDiagEstado({ ok: false, texto: `Diagnóstico: ${e.message}` });
       const corte = e instanceof TypeError; // fetch cortado: cambio de página o red
       if (corte) reintentarDiagPronto();
       guardarDiagEstado({
