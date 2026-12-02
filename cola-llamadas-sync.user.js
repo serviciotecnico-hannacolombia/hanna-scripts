@@ -2,6 +2,7 @@
 // @name         Cola de Llamadas Sync - Hanna Colombia
 // @namespace    https://intranet.hannacolombia.com/
 // @version      0.7.0
+// @version      0.7.1
 // @description  Conecta la intranet con la app de Servicio Técnico (módulo Llamadas). En el Libro de Trabajo: envía la lista "Esperando Llamada Seguimiento Diagnóstico" (y la relee cada 10 min con cualquier pestaña de la intranet abierta). En el formulario "Llamada de Seguimiento Diagnóstico": fecha sugerida con la carga real del equipo, calendario con festivos, mensajes rápidos compartidos, avisos de prioritaria y de quién está llamando, llamada agrupada por cliente, avisos de la cotización en SGV (cerrada o con seguimiento del asesor), resultado de la llamada al reprogramar (contestó, no contesta, buzón o gestionado por otro; con aviso de intentos seguidos sin respuesta y reintento al siguiente día hábil) y registro de la llamada en la bitácora al dar Continuar. Lee las «Acciones sobre cotización en SGV» de cada OTST (al abrirla y en segundo plano). Módulo Diagnósticos: cada 10 min lee la lista de OTST en «Diagnóstico» y «Regularización de Morosidad» (deja el filtro de la lista como estaba) y las fichas de esas OTST (equipos y fecha real del diagnóstico). Nunca presiona Continuar por ti (salvo el cierre automático del grupo, si lo activas en la app). En el reporte "Facturación Servicio Técnico In-situ": envía la facturación del mes a Indicadores (y la relee cada 15 min).
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/*
@@ -30,6 +31,7 @@
   'use strict';
 
   const VERSION = '0.7.0';
+  const VERSION = '0.7.1';
   const ENDPOINT = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/llamadas-sync';
   const ENDPOINT_DIAG = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/diagnosticos-sync';
   const URL_LIBRO = '/stecnico/libro_trabajo';
@@ -54,6 +56,7 @@
     diagUltima: 'hll_diag_ultima',    // última lectura de la cola de Diagnóstico
     diagBloqueo: 'hll_diag_bloqueo',  // una sola pestaña lee la cola de Diagnóstico a la vez
     diagEstado: 'hll_diag_estado',
+    diagFiltro: 'hll_diag_filtro',    // filtro de la lista /stecnico de la persona, mientras una lectura lo tiene cambiado
     fichasUltima: 'hll_fichas_ultima', // fichas de OTST del módulo Diagnósticos
     fichasBloqueo: 'hll_fichas_bloqueo',
     fichasEstado: 'hll_fichas_estado',
@@ -438,6 +441,7 @@
   // ═════════════════════════════════════════════
   const DIAG_CADA_MS = 10 * 60 * 1000;
   const DIAG_BLOQUEO_MS = 3 * 60 * 1000;
+  const DIAG_REINTENTO_MS = 2 * 60 * 1000; // tras una lectura cortada no se esperan los 10 min
   const FICHAS_POR_VUELTA = 20;
   const ESTADOS_DIAG = [['100', 'diagnostico'], ['150', 'moroso']];
 
@@ -480,8 +484,19 @@
 
   const aDoc = async (r) => new DOMParser().parseFromString(await r.text(), 'text/html');
 
+  // Un corte de red momentáneo («Failed to fetch») se reintenta una vez. Si la
+  // pestaña cambió de página, el script se detiene igual y reintenta otra pestaña.
+  async function pedirIntranet(url, opciones = {}) {
+    const o = { credentials: 'same-origin', ...opciones };
+    try { return await fetch(url, o); } catch (e) {
+      await espera(2000);
+      return fetch(url, o);
+    }
+  }
+
   async function formularioStecnico() {
     const doc = await aDoc(await fetch('/stecnico', { credentials: 'same-origin' }));
+    const doc = await aDoc(await pedirIntranet('/stecnico'));
     const f = doc.getElementById('stecnico-list') || [...doc.forms].find((x) => /stecnico_list/.test(x.innerHTML));
     if (!f) throw new Error('no se encontró el filtro de la lista de OTST (¿se cerró la sesión de la intranet?)');
     const valores = new URLSearchParams(new FormData(f));
@@ -494,6 +509,12 @@
 
   const postStecnico = async (params) =>
     aDoc(await fetch('/stecnico', { method: 'POST', body: params, credentials: 'same-origin' }));
+    aDoc(await pedirIntranet('/stecnico', { method: 'POST', body: params }));
+
+  // Campos del filtro (sin form_build_id ni token, que cambian en cada página)
+  const camposFiltro = (v) => [...v].filter(([k]) => k.startsWith('stecnico_list_'));
+  // ¿El filtro actual es el que deja una lectura de Diagnósticos a medias?
+  const esFiltroDeLectura = (v) => ['100', '150'].includes(v.get('stecnico_list_estado')) && !v.get('stecnico_list_searchtext');
 
   // Lee todas las páginas de un filtro. total = lo que declara la lista (páginas × tamaño)
   async function leerFiltro(valores, estado, tecnico = 'all') {
@@ -511,6 +532,7 @@
     let enUltima = primera.length;
     for (let pg = 1; pg <= ultima; pg++) {
       const pag = leerListaStecnico(await aDoc(await fetch(`/stecnico?page=${pg}`, { credentials: 'same-origin' })));
+      const pag = leerListaStecnico(await aDoc(await pedirIntranet(`/stecnico?page=${pg}`)));
       filas = filas.concat(pag);
       enUltima = pag.length;
     }
@@ -520,6 +542,11 @@
   // { filas: [... con estado], completa, vacia, resumen }
   async function leerColaDiagnostico() {
     const { valores, tecnicos } = await formularioStecnico();
+    // Si una lectura anterior se cortó con la lista filtrada en Diagnóstico, el
+    // filtro «original» de la persona es el que se guardó entonces
+    const pendiente = GM_getValue(G.diagFiltro, null);
+    if (Array.isArray(pendiente) && esFiltroDeLectura(valores)) pendiente.forEach(([k, x]) => valores.set(k, x));
+    GM_setValue(G.diagFiltro, camposFiltro(valores));
     const filas = [];
     let completa = true;
     const resumen = {};
@@ -542,11 +569,26 @@
     } finally {
       // El filtro de la lista vuelve a quedar como lo tenía la persona
       try { await postStecnico(valores); } catch (e) { /* se intenta de nuevo en la próxima lectura */ }
+      try {
+        await postStecnico(valores);
+        GM_setValue(G.diagFiltro, null);
+      } catch (e) { /* queda guardado: lo restaura la próxima lectura */ }
     }
     return { filas, completa, vacia: !filas.length, resumen };
   }
 
   const guardarDiagEstado = (e) => { GM_setValue(G.diagEstado, { ...e, ts: Date.now() }); pintar(); };
+  // La próxima vuelta (de esta u otra pestaña) en DIAG_REINTENTO_MS, no en 10 min
+  const reintentarDiagPronto = () => GM_setValue(G.diagUltima, Date.now() - DIAG_CADA_MS + DIAG_REINTENTO_MS);
+
+  // La lectura hace ~10 peticiones seguidas (~15 s) desde la pestaña en uso: si
+  // la persona cambia de página a mitad, el navegador las corta («Failed to fetch»).
+  let leyendoDiag = false;
+  window.addEventListener('pagehide', () => {
+    if (!leyendoDiag) return;
+    GM_setValue(G.diagBloqueo, 0);
+    reintentarDiagPronto();
+  });
 
   async function quizasLeerDiagnosticos(forzar = false, forzarEnvio = false) {
     if (!GM_getValue(G.token, '')) return;
@@ -555,6 +597,7 @@
     if (ahora - GM_getValue(G.diagBloqueo, 0) < DIAG_BLOQUEO_MS) return;
     GM_setValue(G.diagBloqueo, ahora);
     GM_setValue(G.diagUltima, ahora);
+    leyendoDiag = true;
     try {
       const { filas, completa, vacia, resumen } = await leerColaDiagnostico();
       let r;
@@ -575,7 +618,15 @@
       setTimeout(() => quizasLeerFichasDiag(true), 3000);
     } catch (e) {
       guardarDiagEstado({ ok: false, texto: `Diagnóstico: ${e.message}` });
+      const corte = e instanceof TypeError; // fetch cortado: cambio de página o red
+      if (corte) reintentarDiagPronto();
+      guardarDiagEstado({
+        ok: false,
+        texto: corte ? 'Diagnóstico: la lectura se cortó (¿cambiaste de página?) · se reintenta en 2 min'
+          : `Diagnóstico: ${e.message}`,
+      });
     } finally {
+      leyendoDiag = false;
       GM_setValue(G.diagBloqueo, 0);
     }
   }
