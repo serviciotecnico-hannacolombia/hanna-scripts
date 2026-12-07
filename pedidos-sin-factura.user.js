@@ -1,0 +1,684 @@
+// ==UserScript==
+// @name         Pedidos sin factura – conteo, montos y Excel
+// @namespace    automatizaciones-pedidos
+// @version      0.9
+// @description  Lee "Pedidos con OTST", consulta cada pedido (fecha de Facturación) y su NV (monto), muestra avance contra la meta y exporta a Excel.
+// @author       Servicio Técnico Hanna Colombia
+// @match        https://intranet.hannacolombia.com/stecnico/libro_trabajo*
+// @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
+// @grant        none
+// @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/pedidos-sin-factura.user.js
+// @downloadURL  https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/pedidos-sin-factura.user.js
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ======================= CONFIGURACIÓN =======================
+  const CONFIG = {
+    columnas: { id: 'ID', creado: 'Creado', facturado: 'Facturado', cot: 'COT', otst: 'OTST', oc: 'OC',
+      nv: 'NV', fv: 'FV', rmv: 'RMV', cliente: 'Cliente', vendedor: 'Vendedor', proceso: 'Proceso Actual', tiempo: 'Tiempo Restante' },
+    urlPedido: (id) => `/sgp/item/${id}`,
+    urlNV: (nv) => `/basefunctions/documentos/view?tipo=NV&NUMERO=${nv}`,
+    // Sin factura = columna Facturado vacía o "-"
+    sinFactura: (f) => esVacio(f.facturado),
+    // Con remisión = columna RMV con número
+    conRemision: (f) => !esVacio(f.rmv),
+    // ¿A qué pedidos se les consulta el monto en la NV? 'sin_factura' o 'todos'
+    consultarMontoDe: 'sin_factura',
+    // Códigos de producto que cuentan para la meta de servicios (empiezan por…)
+    prefijosServicio: ['RV', 'CAL', 'MAN', '70001'],
+    // Tipos de servicio para los filtros (el primero que coincida gana)
+    tiposServicio: [
+      { nombre: 'Reparaciones', prefijos: ['70001'] },
+      { nombre: 'Mantenimiento', prefijos: ['MAN'] },
+      { nombre: 'Calibraciones', prefijos: ['RV', 'CAL'] },
+    ],
+    consultasEnParalelo: 3,
+    cacheHoras: 12,
+    colorSinFactura: '#fff3cd',
+    colorConRemision: '#d4edda',
+    // Meta del mes: se lee del reporte "Facturación de Mantenimientos" (filas Meta y Venta, columna del mes actual)
+    urlReporteMeta: '/sgv/reportes/facturacion_mantenimientos',
+    refrescarMetaCadaMin: 5,
+    animacion: 'edificio', // 'edificio' o 'carrito'
+    pisosEdificio: 10,     // cada piso = 10% de la meta
+    colorPorCerrar: '#e8e0f5',   // facturados que siguen en la tabla (por cerrar)
+  };
+  // ==============================================================
+
+  const LS_META = 'tm_meta_pedidos', LS_META_TIPO = 'tm_meta_tipo', LS_CACHE = 'tm_cache_pedidos_v7';
+  const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
+
+  const esVacio = (v) => { const t = (v || '').trim(); return t === '' || t === '-' || t === '--'; };
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const pesos = (n) => n == null ? '' : '$ ' + Math.round(n).toLocaleString('es-CO');
+  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  function parseMonto(t) {
+    if (!t) return null;
+    let s = t.replace(/[^\d.,-]/g, '');
+    if (!s) return null;
+    if (/,\d{1,2}$/.test(s)) s = s.replace(/\./g, '').replace(',', '.');      // 1.234.567,89
+    else if (/\.\d{1,2}$/.test(s)) s = s.replace(/,/g, '');                  // 1,234,567.89
+    else s = s.replace(/[.,]/g, '');                                         // 1.234.567
+    const n = parseFloat(s);
+    return isNaN(n) ? null : n;
+  }
+
+  // ---------- Caché (para no consultar lo mismo cada vez) ----------
+  let cache = {};
+  try { cache = JSON.parse(localStorage.getItem(LS_CACHE) || '{}'); } catch (e) { cache = {}; }
+  const guardarCache = () => localStorage.setItem(LS_CACHE, JSON.stringify(cache));
+  const vigente = (c) => c && (Date.now() - c.t) < CONFIG.cacheHoras * 3600e3;
+
+  // ---------- Lectura de la tabla principal ----------
+  // Fila de encabezado: la que tiene "Facturado", "FV" y "Vendedor" (sean th o td).
+  function encontrarTabla() {
+    for (const tr of document.querySelectorAll('tr')) {
+      const heads = [...tr.children].map((c) => norm(c.textContent));
+      if (heads.includes('facturado') && heads.includes('fv') && heads.includes('vendedor')) return tr;
+    }
+    return null;
+  }
+
+  // Filas de datos: en la misma tabla del encabezado, o (si la página separa encabezado y cuerpo
+  // en dos tablas, como DataTables) en la tabla más cercana que tenga filas con datos.
+  function filasDeDatos(trHead) {
+    const n = trHead.children.length;
+    const deTabla = (t) => [...t.querySelectorAll('tr')].filter((tr) => tr !== trHead && tr.querySelectorAll('td').length >= n - 2);
+    const propia = trHead.closest('table');
+    let filas = deTabla(propia);
+    if (filas.length) return filas;
+    let cont = propia.parentElement;
+    for (let nivel = 0; cont && nivel < 6; nivel++, cont = cont.parentElement) {
+      for (const t of cont.querySelectorAll('table')) {
+        if (t === propia) continue;
+        filas = deTabla(t);
+        if (filas.length) return filas;
+      }
+    }
+    return [];
+  }
+
+  function leerFilas(trHead) {
+    const ths = [...trHead.children];
+    const idx = {};
+    ths.forEach((th, i) => {
+      const n = norm(th.textContent);
+      for (const [k, nombre] of Object.entries(CONFIG.columnas)) if (n === norm(nombre)) idx[k] = i;
+    });
+    const filas = [];
+    for (const tr of filasDeDatos(trHead)) {
+      const tds = tr.children;
+      const f = { tr };
+      for (const k of Object.keys(CONFIG.columnas)) f[k] = idx[k] != null && tds[idx[k]] ? tds[idx[k]].textContent.replace(/\s+/g, ' ').trim() : '';
+      f.id = (f.id.match(/\d+/) || [''])[0];
+      f.nv = (f.nv.match(/\d+/) || [''])[0];
+      if (!f.id) continue;
+      f.sinFactura = CONFIG.sinFactura(f);
+      f.conRemision = CONFIG.conRemision(f);
+      const c = cache[f.id] || {};
+      f.fechaFact = c.fechaFact; f.mesFact = c.mesFact; f.monto = c.monto; f.items = c.items || [];
+      f.servicios = f.items.filter((it) => it.servicio);
+      f.montoServicios = f.servicios.reduce((a, it) => a + (it.valor || 0), 0);
+      filas.push(f);
+    }
+    return filas;
+  }
+
+  // ---------- Consultas a otras páginas ----------
+  async function traerHTML(url) {
+    const r = await fetch(url, { credentials: 'include' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return new DOMParser().parseFromString(await r.text(), 'text/html');
+  }
+
+  // Página del pedido: tabla "Evolución Procesos", fila "Facturación", columna "Fin"
+  function leerFechaFacturacion(doc) {
+    for (const tr of doc.querySelectorAll('tr')) {
+      const tds = tr.querySelectorAll('td');
+      if (tds.length >= 3 && norm(tds[0].textContent) === 'facturación') {
+        const fin = tds[2].textContent.trim();
+        const m = fin.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+        if (!m) return { fechaFact: fin || 'Pendiente', mesFact: 'Pendiente' };
+        return { fechaFact: `${m[1]}/${m[2]}/${m[3]}`, mesFact: `${MESES[+m[2] - 1]} ${m[3]}` };
+      }
+    }
+    return { fechaFact: 'Sin dato', mesFact: 'Sin dato' };
+  }
+
+  const esServicio = (cod) => CONFIG.prefijosServicio.some((p) => (cod || '').toUpperCase().startsWith(p.toUpperCase()));
+  const tipoDe = (cod) => (CONFIG.tiposServicio.find((t) => t.prefijos.some((p) => (cod || '').toUpperCase().startsWith(p.toUpperCase()))) || { nombre: 'Otros' }).nombre;
+
+  // Página de la NV: líneas de producto. Busca la tabla cuyo encabezado tenga "Código"/"Referencia"
+  // y toma código, descripción, cantidad y valor total de cada línea.
+  function leerItemsNV(doc) {
+    for (const tabla of doc.querySelectorAll('table')) {
+      const filaHead = [...tabla.querySelectorAll('tr')].find((tr) => /c[oó]digo|referencia|item/i.test(tr.textContent) && tr.querySelectorAll('th,td').length >= 3);
+      if (!filaHead) continue;
+      const heads = [...filaHead.querySelectorAll('th,td')].map((c) => norm(c.textContent));
+      const col = (re) => heads.findIndex((h) => re.test(h));
+      const iCod = col(/c[oó]digo|referencia|^item/);
+      if (iCod < 0) continue;
+      const iDesc = col(/descrip|producto|nombre/);
+      const iCant = col(/cant/);
+      const filas = [...tabla.querySelectorAll('tr')].filter((r) => r !== filaHead && filaHead.compareDocumentPosition(r) & 4)
+        .map((r) => [...r.querySelectorAll('td')]).filter((tds) => tds.length >= heads.length - 1)
+        .filter((tds) => { const c = (tds[iCod]?.textContent || '').trim(); return c && !/total/i.test(c); });
+      if (!filas.length) continue;
+      // Columna del valor: la que diga "valor total"/"total"/"subtotal"; si no trae números, la columna
+      // numérica más a la derecha con valores grandes (pesos).
+      const suma = (i) => filas.reduce((a, tds) => a + (parseMonto(tds[i]?.textContent) || 0), 0);
+      let iVal = col(/(valor|precio|vr\.?|vlr\.?)\s*(total|neto)|^total|^subtotal|^importe/);
+      if (iVal < 0 || suma(iVal) === 0) {
+        iVal = -1;
+        for (let i = heads.length - 1; i >= 0; i--) {
+          if (i === iCod || i === iCant || i === iDesc || /%|desc|iva|impuesto/.test(heads[i])) continue;
+          if (filas.some((tds) => (parseMonto(tds[i]?.textContent) || 0) >= 1000)) { iVal = i; break; }
+        }
+      }
+      const items = filas.map((tds) => {
+        const codigo = tds[iCod].textContent.trim();
+        return { codigo, descripcion: iDesc >= 0 ? tds[iDesc].textContent.trim() : '',
+          cantidad: iCant >= 0 ? parseMonto(tds[iCant].textContent) || 0 : 1,
+          valor: iVal >= 0 ? parseMonto(tds[iVal]?.textContent) || 0 : 0, servicio: esServicio(codigo), tipo: tipoDe(codigo) };
+      });
+      return items;
+    }
+    return [];
+  }
+
+  // Página de la NV: busca la etiqueta "Total" y toma el número a su lado.
+  function leerMontoNV(doc) {
+    // Primero el valor NETO (etiqueta "Neto $", "Neto", "Valor neto"); si no existe, el total.
+    const reNeto = /^(valor\s+|total\s+|subtotal\s+)?neto\s*(\$|cop)?\s*:?$/i;
+    let neto = null;
+    for (const el of doc.querySelectorAll('td,th,span,b,strong,label,div,p')) {
+      if (el.children.length > 2 || !reNeto.test(el.textContent.trim())) continue;
+      let sig = el.nextElementSibling;
+      while (sig && parseMonto(sig.textContent) == null) sig = sig.nextElementSibling;
+      if (!sig && el.parentElement && el.parentElement.tagName !== 'TR') {
+        sig = el.parentElement.nextElementSibling;
+        while (sig && parseMonto(sig.textContent) == null) sig = sig.nextElementSibling;
+      }
+      if (sig) neto = parseMonto(sig.textContent);
+    }
+    if (neto != null) return neto;
+    const etiquetas = /^(valor\s+)?total(\s+(a\s+pagar|general|neto|nv))?\s*:?$/i;
+    let candidato = null;
+    for (const el of doc.querySelectorAll('td,th,span,b,strong,label,div,p')) {
+      if (el.children.length > 2) continue;
+      if (!etiquetas.test(el.textContent.trim())) continue;
+      let sig = el.nextElementSibling;
+      while (sig && parseMonto(sig.textContent) == null) sig = sig.nextElementSibling;
+      if (sig) candidato = parseMonto(sig.textContent); // se queda con el último "Total" (suele ser el general)
+    }
+    if (candidato != null) return candidato;
+    const m = [...doc.body.innerText.matchAll(/total[^\d$]{0,30}\$?\s*([\d.,]{4,})/gi)];
+    return m.length ? parseMonto(m[m.length - 1][1]) : null;
+  }
+
+  async function consultar(filas, alAvanzar) {
+    const tareas = filas.filter((f) => !vigente(cache[f.id]));
+    let hechas = 0;
+    const trabajar = async () => {
+      while (tareas.length) {
+        const f = tareas.shift();
+        const c = { t: Date.now() };
+        try { Object.assign(c, leerFechaFacturacion(await traerHTML(CONFIG.urlPedido(f.id)))); }
+        catch (e) { c.fechaFact = 'Error'; c.mesFact = 'Error'; }
+        const quiereMonto = CONFIG.consultarMontoDe === 'todos' || f.sinFactura;
+        if (quiereMonto && f.nv) {
+          try { const d = await traerHTML(CONFIG.urlNV(f.nv)); c.items = leerItemsNV(d); c.monto = leerMontoNV(d); if (c.monto == null && c.items.length) c.monto = c.items.reduce((a, it) => a + it.valor, 0); } catch (e) { c.monto = null; }
+        }
+        cache[f.id] = c;
+        hechas++; alAvanzar(hechas, hechas + tareas.length);
+        if (hechas % 10 === 0) guardarCache();
+      }
+    };
+    await Promise.all(Array.from({ length: CONFIG.consultasEnParalelo }, trabajar));
+    guardarCache();
+  }
+
+  // ---------- Agrupaciones ----------
+  function agrupar(lista, clave) {
+    const m = new Map();
+    for (const f of lista) {
+      const k = f[clave] || '(vacío)';
+      const g = m.get(k) || { nombre: k, cantidad: 0, conRemision: 0, monto: 0, ids: [] };
+      g.cantidad++; if (f.conRemision) g.conRemision++; g.monto += f.monto || 0; g.ids.push(f.id);
+      m.set(k, g);
+    }
+    return [...m.values()].sort((a, b) => b.cantidad - a.cantidad);
+  }
+
+  // ---------- Meta del mes desde el reporte ----------
+  const LS_VENTA_PREV = 'tm_venta_mes_prev';
+  let metaMes = null; // { mes, meta, venta, hora } o { error }
+  let carritoPct = null, celebrar = null, pisosMostrados = null;
+
+  async function actualizarMetaMes() {
+    try {
+      const doc = await traerHTML(CONFIG.urlReporteMeta);
+      const mesActual = MESES[new Date().getMonth()].toLowerCase();
+      let iMes = -1, meta = null, venta = null;
+      for (const tr of doc.querySelectorAll('tr')) {
+        const celdas = [...tr.children].map((c) => norm(c.textContent));
+        if (celdas[0] === 'mes') iMes = celdas.indexOf(mesActual);
+        else if (iMes >= 0 && celdas[0] === 'meta') meta = parseMonto(tr.children[iMes]?.textContent);
+        else if (iMes >= 0 && celdas[0] === 'venta') venta = parseMonto(tr.children[iMes]?.textContent);
+      }
+      if (iMes < 0 || meta == null) throw new Error('no encontré la tabla Meta/Venta');
+      venta = venta || 0;
+      const clave = new Date().toISOString().slice(0, 7);
+      let prev = null;
+      try { prev = JSON.parse(localStorage.getItem(LS_VENTA_PREV)); } catch (e) {}
+      if (prev && prev.mes === clave && venta > prev.venta) celebrar = { subio: venta - prev.venta, cumplida: prev.venta < meta && venta >= meta };
+      localStorage.setItem(LS_VENTA_PREV, JSON.stringify({ mes: clave, venta }));
+      metaMes = { mes: MESES[new Date().getMonth()], meta, venta, hora: new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }) };
+    } catch (e) {
+      metaMes = { error: e.message };
+    }
+    render();
+  }
+
+  // Estilos de la animación (una sola vez)
+  const estilos = document.createElement('style');
+  estilos.textContent = `
+    @keyframes tmRebote { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-3px) } }
+    @keyframes tmHumo { 0% { opacity:.8; transform: translate(0,0) scale(.6) } 100% { opacity:0; transform: translate(-18px,-10px) scale(1.4) } }
+    @keyframes tmSube { 0% { opacity:0; transform: translateY(6px) } 15% { opacity:1 } 100% { opacity:0; transform: translateY(-40px) } }
+    @keyframes tmConfeti { 0% { transform: translateY(-10px) rotate(0) ; opacity:1 } 100% { transform: translateY(110vh) rotate(720deg); opacity:.7 } }
+    @keyframes tmBrillo { 0%,100% { transform: scale(1) } 50% { transform: scale(1.25) } }
+    .tm-carrito { position:absolute; bottom:8px; font-size:26px; transition:left 2.5s cubic-bezier(.25,.8,.3,1); transform:scaleX(-1) }
+    .tm-carrito span { display:inline-block; animation: tmRebote .5s infinite }
+    .tm-humo { position:absolute; bottom:12px; font-size:12px; animation: tmHumo 1s infinite }
+    .tm-sube { position:absolute; top:-4px; right:6px; font-weight:bold; color:#28a745; animation: tmSube 3s forwards; white-space:nowrap }
+    @keyframes tmPiso { 0% { transform: translateY(-60px); opacity:0 } 70% { transform: translateY(3px); opacity:1 } 100% { transform: translateY(0) } }
+    @keyframes tmGrua { 0%,100% { transform: rotate(-3deg) } 50% { transform: rotate(3deg) } }
+    @keyframes tmObrero { 0%,100% { transform: translateX(0) } 50% { transform: translateX(6px) } }
+    .tm-piso-nuevo { animation: tmPiso .8s ease-out both }
+    .tm-confeti { position:fixed; top:-20px; z-index:100001; font-size:20px; pointer-events:none; animation: tmConfeti linear forwards }`;
+  document.head.appendChild(estilos);
+
+  function lluviaConfeti(n) {
+    const piezas = ['🎉', '🎊', '💰', '⭐', '✨', '💵'];
+    for (let i = 0; i < n; i++) {
+      const c = document.createElement('span');
+      c.className = 'tm-confeti';
+      c.textContent = piezas[i % piezas.length];
+      c.style.left = Math.random() * 100 + 'vw';
+      c.style.animationDuration = (2 + Math.random() * 2.5) + 's';
+      c.style.animationDelay = Math.random() * .8 + 's';
+      document.body.appendChild(c);
+      setTimeout(() => c.remove(), 6000);
+    }
+  }
+
+  function edificioMeta() {
+    const { mes, meta, venta, hora } = metaMes;
+    const pct = meta > 0 ? Math.round(venta / meta * 100) : 0;
+    const N = CONFIG.pisosEdificio, porPiso = 100 / N;
+    const llenos = Math.min(N, Math.floor(Math.min(100, pct) / porPiso));
+    const avancePiso = Math.min(100, pct) >= 100 ? 0 : Math.round((Math.min(100, pct) % porPiso) / porPiso * 100);
+    const cumplida = venta >= meta;
+    const anteriores = pisosMostrados == null ? 0 : pisosMostrados; // al abrir la página el edificio se construye desde cero
+    const ventanas = (luz) => Array.from({ length: 4 }, () => `<span style="display:inline-block;width:7px;height:6px;margin:0 3px;background:${luz ? '#ffd54f' : '#90a4ae'};border-radius:1px"></span>`).join('');
+    let pisos = '';
+    for (let i = 0; i < N; i++) {
+      const nuevo = i >= anteriores && i < llenos;
+      if (i < llenos) {
+        pisos += `<div class="${nuevo ? 'tm-piso-nuevo' : ''}" style="height:12px;margin-top:1px;background:${i % 2 ? '#5c7a99' : '#4f6d8a'};border-radius:2px;display:flex;align-items:center;justify-content:center;${nuevo ? `animation-delay:${(i - anteriores) * .35}s` : ''}">${ventanas(true)}</div>`;
+      } else if (i === llenos && !cumplida) {
+        pisos += `<div style="height:12px;margin-top:1px;border:1px dashed #f0ad4e;border-radius:2px;position:relative;background:linear-gradient(90deg,#ffe0a3 ${avancePiso}%,transparent ${avancePiso}%)">
+          <span style="position:absolute;left:4px;top:-5px;font-size:12px;animation:tmObrero 1.2s infinite">👷</span></div>`;
+      } else {
+        pisos += `<div style="height:12px;margin-top:1px;border:1px dotted #ddd;border-radius:2px"></div>`;
+      }
+    }
+    const techo = cumplida ? '<div style="text-align:center;font-size:20px;line-height:20px;animation:tmBrillo 1s infinite">🏆</div>'
+      : `<div style="text-align:right;font-size:22px;line-height:20px;transform-origin:bottom right;animation:tmGrua 3s infinite">🏗️</div>`;
+    return `<div style="margin:8px 0 4px"><div style="display:flex;justify-content:space-between"><b>Mantenimientos ${mes}</b><b>${pct}%</b></div>
+      <div style="display:flex;gap:12px;align-items:flex-end;margin-top:4px;position:relative">
+        <div style="width:120px;flex:none">
+          ${techo}
+          <div style="display:flex;flex-direction:column-reverse">${pisos}</div>
+          <div style="height:4px;background:#8d6e63;border-radius:2px"></div>
+        </div>
+        <div style="flex:1;font-size:12px;line-height:1.5">
+          <div>Piso <b>${Math.min(N, llenos + (cumplida ? 0 : 1))}</b> de ${N}</div>
+          <div>Venta: <b>${pesos(venta)}</b></div>
+          <div>Meta: <b>${pesos(meta)}</b></div>
+          <div style="color:${cumplida ? '#28a745' : '#555'}">${cumplida ? '<b>¡Edificio terminado! 🎉</b>' : `Faltan <b>${pesos(Math.max(0, meta - venta))}</b>`}</div>
+          <small style="color:#999">actualizado ${hora}</small>
+        </div>
+        <div id="tm-sube-slot"></div>
+      </div></div>`;
+  }
+
+  function pistaMeta() {
+    if (!metaMes) return '<div style="color:#888;margin:6px 0">Cargando meta del mes…</div>';
+    if (metaMes.error) return `<div style="color:#b00;margin:6px 0">No pude leer la meta del reporte (${esc(metaMes.error)}).</div>`;
+    if (CONFIG.animacion === 'edificio') return edificioMeta();
+    const { mes, meta, venta, hora } = metaMes;
+    const pct = meta > 0 ? Math.round(venta / meta * 100) : 0;
+    const pos = Math.min(100, pct);
+    const falta = Math.max(0, meta - venta);
+    const cumplida = venta >= meta;
+    const hitos = [25, 50, 75].map((h) => `<div style="position:absolute;left:${h}%;bottom:4px;width:1px;height:10px;background:${pos >= h ? '#28a745' : '#bbb'}"></div>
+      <div style="position:absolute;left:calc(${h}% - 10px);bottom:-14px;font-size:9px;color:#888">${h}%</div>`).join('');
+    return `<div style="margin:8px 0 4px"><div style="display:flex;justify-content:space-between"><b>Mantenimientos ${mes}</b><b>${pct}%</b></div>
+      <div id="tm-pista" style="position:relative;height:46px;margin:4px 6px 16px 0;background:linear-gradient(#eaf4ff,#fff);border-radius:6px;overflow:visible">
+        <div style="position:absolute;left:0;right:0;bottom:6px;height:3px;background:repeating-linear-gradient(90deg,#999 0 8px,transparent 8px 14px)"></div>
+        <div style="position:absolute;left:0;bottom:6px;height:3px;width:${pos}%;background:#28a745;transition:width 2.5s"></div>
+        ${hitos}
+        <div style="position:absolute;right:-6px;bottom:6px;font-size:24px;${cumplida ? 'animation:tmBrillo 1s infinite' : ''}">${cumplida ? '🏆' : '🏁'}</div>
+        <div id="tm-carrito" class="tm-carrito" style="left:calc(${carritoPct ?? 0}% - 14px)"><span>🛒</span></div>
+        <div id="tm-sube-slot"></div>
+      </div>
+      <div style="display:flex;justify-content:space-between"><span>Venta: <b>${pesos(venta)}</b></span><span>Meta: <b>${pesos(meta)}</b></span></div>
+      <div style="color:${cumplida ? '#28a745' : '#555'}">${cumplida ? '¡Meta cumplida! 🎉' : `Faltan <b>${pesos(falta)}</b>`} <small style="color:#999">· actualizado ${hora}</small></div></div>`;
+  }
+
+  function animarCarrito() {
+    if (!metaMes || metaMes.error) return;
+    if (CONFIG.animacion === 'edificio') {
+      const pct = metaMes.meta > 0 ? metaMes.venta / metaMes.meta * 100 : 0;
+      pisosMostrados = Math.min(CONFIG.pisosEdificio, Math.floor(Math.min(100, pct) / (100 / CONFIG.pisosEdificio)));
+    }
+    const destino = Math.min(100, metaMes.meta > 0 ? metaMes.venta / metaMes.meta * 100 : 0);
+    const car = panel.querySelector('#tm-carrito');
+    if (car && carritoPct !== destino) {
+      requestAnimationFrame(() => requestAnimationFrame(() => { car.style.left = `calc(${destino}% - 14px)`; }));
+      if (carritoPct != null && destino > carritoPct) {
+        const humo = document.createElement('div'); humo.className = 'tm-humo'; humo.textContent = '💨';
+        car.appendChild(humo); setTimeout(() => humo.remove(), 2600);
+      }
+      carritoPct = destino;
+    }
+    if (celebrar) {
+      const slot = panel.querySelector('#tm-sube-slot');
+      if (slot) { const t = document.createElement('div'); t.className = 'tm-sube'; t.textContent = `+${pesos(celebrar.subio)} 🎉`; slot.appendChild(t); }
+      lluviaConfeti(celebrar.cumplida ? 80 : 25);
+      celebrar = null;
+    }
+  }
+
+  // ---------- Panel flotante ----------
+  const panel = document.createElement('div');
+  panel.style.cssText = 'position:fixed;z-index:99999;width:320px;background:#fff;border:1px solid #ccc;' +
+    'border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.2);font:13px Arial,sans-serif;color:#222';
+  let colapsado = false, estadoConsulta = '';
+
+  // Posición: por defecto abajo a la IZQUIERDA. Se puede arrastrar desde la barra azul y se recuerda.
+  const LS_POS = 'tm_pos_panel_pedidos';
+  function aplicarPosicion() {
+    let pos = null;
+    try { pos = JSON.parse(localStorage.getItem(LS_POS)); } catch (e) {}
+    if (pos) {
+      const x = Math.min(Math.max(0, pos.x), window.innerWidth - 120), y = Math.min(Math.max(0, pos.y), window.innerHeight - 40);
+      Object.assign(panel.style, { left: x + 'px', top: y + 'px', right: 'auto', bottom: 'auto' });
+    } else Object.assign(panel.style, { left: '16px', bottom: '16px', right: 'auto', top: 'auto' });
+  }
+  aplicarPosicion();
+  let arrastrado = false;
+  panel.addEventListener('mousedown', (e) => {
+    if (!e.target.closest('#tm-hdr')) return;
+    e.preventDefault();
+    const r = panel.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top, x0 = e.clientX, y0 = e.clientY;
+    arrastrado = false;
+    const mover = (ev) => {
+      if (Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) > 4) arrastrado = true;
+      if (!arrastrado) return;
+      Object.assign(panel.style, { left: (ev.clientX - dx) + 'px', top: (ev.clientY - dy) + 'px', right: 'auto', bottom: 'auto' });
+    };
+    const soltar = () => {
+      document.removeEventListener('mousemove', mover); document.removeEventListener('mouseup', soltar);
+      if (arrastrado) { const r2 = panel.getBoundingClientRect(); localStorage.setItem(LS_POS, JSON.stringify({ x: r2.left, y: r2.top })); }
+    };
+    document.addEventListener('mousemove', mover); document.addEventListener('mouseup', soltar);
+  });
+  panel.addEventListener('dblclick', (e) => { if (e.target.closest('#tm-hdr')) { localStorage.removeItem(LS_POS); aplicarPosicion(); } });
+  window.addEventListener('resize', () => { if (localStorage.getItem(LS_POS)) aplicarPosicion(); });
+
+  const barra = (valor, total, color, texto, fmt = (n) => n) => {
+    const pct = total > 0 ? Math.min(100, Math.round(valor / total * 100)) : 0;
+    return `<div style="margin:6px 0"><div style="display:flex;justify-content:space-between"><span>${texto}</span><b>${fmt(valor)} / ${fmt(total)} (${pct}%)</b></div>
+      <div style="background:#eee;border-radius:4px;height:10px"><div style="width:${pct}%;background:${color};height:10px;border-radius:4px"></div></div></div>`;
+  };
+
+  function render() {
+    const tabla = encontrarTabla();
+    if (!tabla) { panel.remove(); return; }
+    if (!panel.isConnected) document.body.appendChild(panel);
+    const filas = leerFilas(tabla);
+    const sin = filas.filter((f) => f.sinFactura);
+    const sinConRmv = sin.filter((f) => f.conRemision);
+    const facturados = filas.length - sin.length;
+    const porCerrar = filas.filter((f) => !f.sinFactura);
+    const etapasCierre = agrupar(porCerrar, 'proceso');
+    const montoPend = sin.reduce((s, f) => s + (f.monto || 0), 0);
+    const montoConRmv = sinConRmv.reduce((s, f) => s + (f.monto || 0), 0);
+    const hayMontos = sin.some((f) => f.monto != null);
+    const sinConServ = sin.filter((f) => f.servicios.length);
+    const montoServ = sin.reduce((a, f) => a + f.montoServicios, 0);
+    const hayItems = sin.some((f) => f.items.length);
+
+    filas.forEach((f) => { f.tr.style.background = !f.sinFactura ? CONFIG.colorPorCerrar : f.conRemision ? CONFIG.colorConRemision : CONFIG.colorSinFactura; });
+
+    panel.innerHTML = `
+      <div id="tm-hdr" style="padding:8px 10px;background:#1f6fb2;color:#fff;border-radius:8px 8px 0 0;cursor:move;user-select:none;display:flex;justify-content:space-between" title="Arrastra para mover · clic para contraer · doble clic para volver a la posición inicial">
+        <b>Por facturar: ${sin.length} de ${filas.length}</b><span>${colapsado ? '▲' : '▼'}</span></div>
+      <div style="padding:10px;${colapsado ? 'display:none' : ''}">
+        ${barra(facturados, filas.length, '#1f6fb2', 'Facturados')}
+        ${barra(sinConRmv.length, sin.length, '#28a745', 'Pendientes que ya tienen remisión (RMV)')}
+        ${sin.length && !sinConRmv.length ? '<small style="color:#888">Ninguno de los pendientes tiene número en la columna RMV.</small>' : ''}
+        ${pistaMeta()}
+        ${metaMes && !metaMes.error && hayItems ? `<div style="color:#555">Si se factura lo pendiente de servicios: <b>${Math.round((metaMes.venta + montoServ) / metaMes.meta * 100)}%</b></div>` : ''}
+        <div>Monto por facturar: <b>${hayMontos ? pesos(montoPend) : '—'}</b></div>
+        <div>…de eso con remisión: <b>${hayMontos ? pesos(montoConRmv) : '—'}</b></div>
+        <div>Servicios por facturar: <b>${hayItems ? `${sinConServ.length} pedidos · ${pesos(montoServ)}` : '—'}</b></div>
+        <div style="margin-top:8px;padding-top:6px;border-top:1px solid #eee"><b style="background:${CONFIG.colorPorCerrar};padding:0 4px">Facturados por cerrar: ${porCerrar.length}</b>
+          ${etapasCierre.slice(0, 5).map((g) => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${esc(g.nombre)}</span><b>${g.cantidad}</b></div>`).join('')}</div>
+        <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+          <button id="tm-consultar">Consultar pedidos y NV</button>
+          <button id="tm-detalle">Ver detalle</button>
+          <button id="tm-cierre">Por cerrar</button>
+          <button id="tm-excel">Excel</button>
+          ${filas.length ? '' : '<button id="tm-diag" title="Copia el HTML de la tabla para enviarlo">Copiar diagnóstico</button>'}
+        </div>
+        <small style="color:#666">${estadoConsulta}</small>
+      </div>`;
+
+    panel.querySelector('#tm-hdr').onclick = () => { if (arrastrado) { arrastrado = false; return; } colapsado = !colapsado; render(); };
+    animarCarrito();
+    panel.querySelector('#tm-cierre').onclick = () => abrirDetalle(leerFilas(tabla), { estado: 'fact', pestana: 'Facturados por cerrar' });
+    panel.querySelector('#tm-detalle').onclick = () => abrirDetalle(leerFilas(tabla));
+    const diag = panel.querySelector('#tm-diag');
+    if (diag) diag.onclick = () => {
+      const t = tabla.closest('table');
+      const txt = 'URL: ' + location.href + '\nFilas de datos: ' + filasDeDatos(tabla).length +
+        '\nTablas en página: ' + document.querySelectorAll('table').length + '\n\n' + t.outerHTML.slice(0, 6000) +
+        '\n\n--- siguiente elemento ---\n' + (t.parentElement.nextElementSibling ? t.parentElement.nextElementSibling.outerHTML.slice(0, 3000) : '(nada)');
+      navigator.clipboard.writeText(txt).then(() => { diag.textContent = '¡Copiado! Pégalo en el chat'; });
+    };
+    panel.querySelector('#tm-excel').onclick = () => exportarExcel(leerFilas(tabla));
+    panel.querySelector('#tm-consultar').onclick = async (e) => {
+      e.target.disabled = true;
+      await consultar(filas, (h, t) => { estadoConsulta = `Consultando… ${h}/${t}`; const s = panel.querySelector('small'); if (s) s.textContent = estadoConsulta; });
+      estadoConsulta = 'Consulta terminada ' + new Date().toLocaleTimeString('es-CO');
+      render();
+    };
+  }
+
+  // ---------- Ventana de detalle ----------
+  const fechaMes = (t) => { const m = (t || '').match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/); return m ? `${m[3]}-${m[2].padStart(2, '0')}` : ''; };
+  const nombreMes = (k) => k ? `${MESES[+k.slice(5) - 1]} ${k.slice(0, 4)}` : '';
+  const mesFactKey = (f) => fechaMes(f.fechaFact);
+
+  // Aplica filtros: tipo de servicio y mes/año (por creación o facturación)
+  function filtrar(filas, fl) {
+    return filas.map((f) => {
+      const items = fl.tipo === 'todos' ? f.items : fl.tipo === 'servicios' ? f.items.filter((it) => it.servicio) : f.items.filter((it) => (it.tipo || tipoDe(it.codigo)) === fl.tipo);
+      return Object.assign(Object.create(null), f, { itemsF: items, montoF: items.reduce((a, it) => a + (it.valor || 0), 0) });
+    }).filter((f) => {
+      if (fl.tipo !== 'todos' && !f.itemsF.length) return false;
+      if (fl.mes) { const k = fl.base === 'fact' ? mesFactKey(f) : fechaMes(f.creado); if (k !== fl.mes) return false; }
+      if (fl.estado === 'pend' && !f.sinFactura) return false;
+      if (fl.estado === 'fact' && f.sinFactura) return false;
+      return true;
+    });
+  }
+
+  function hojas(filasTodas, fl) {
+    const filas = filtrar(filasTodas, fl);
+    const tipoTxt = (f) => [...new Set(f.itemsF.filter((it) => it.servicio).map((it) => it.tipo || tipoDe(it.codigo)))].join(', ');
+    const porClave = (clave) => {
+      const m = new Map();
+      for (const f of filas) {
+        const k = clave(f) || '(vacío)';
+        const g = m.get(k) || { k, n: 0, rmv: 0, serv: 0, monto: 0, montoF: 0, ids: [] };
+        g.n++; if (f.conRemision) g.rmv++; if (f.itemsF.some((it) => it.servicio)) g.serv++;
+        g.monto += f.monto || 0; g.montoF += f.montoF; g.ids.push(f.id); m.set(k, g);
+      }
+      return [...m.values()];
+    };
+    const etiquetaMonto = fl.tipo === 'todos' ? 'Monto ítems' : `Monto ${fl.tipo}`;
+    return {
+      'Por vendedor': [['Vendedor', 'Pedidos', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto, 'Pedidos (códigos)'],
+        ...porClave((f) => f.vendedor).sort((a, b) => b.n - a.n).map((g) => [g.k, g.n, g.rmv, g.serv, Math.round(g.monto), Math.round(g.montoF), g.ids.join(', ')])],
+      'Códigos NV': (() => {
+        const m = new Map();
+        for (const f of filas) for (const it of f.itemsF) {
+          const g = m.get(it.codigo) || { codigo: it.codigo, desc: it.descripcion, tipo: it.servicio ? (it.tipo || tipoDe(it.codigo)) : 'No es servicio', cant: 0, valor: 0, ped: new Set() };
+          g.cant += it.cantidad; g.valor += it.valor; g.ped.add(f.id); m.set(it.codigo, g);
+        }
+        return [['Código', 'Descripción', 'Tipo', 'Cantidad', 'Monto', 'N° pedidos', 'Pedidos'],
+          ...[...m.values()].sort((a, b) => a.tipo.localeCompare(b.tipo) || b.cant - a.cant)
+            .map((g) => [g.codigo, g.desc, g.tipo, g.cant, Math.round(g.valor), g.ped.size, [...g.ped].join(', ')])];
+      })(),
+      'Por tipo de servicio': (() => {
+        const m = new Map();
+        for (const f of filas) for (const it of f.itemsF.filter((x) => x.servicio)) {
+          const t = it.tipo || tipoDe(it.codigo);
+          const g = m.get(t) || { t, cant: 0, valor: 0, ped: new Set() };
+          g.cant += it.cantidad; g.valor += it.valor; g.ped.add(f.id); m.set(t, g);
+        }
+        return [['Tipo', 'Pedidos', 'Cantidad de ítems', 'Monto'], ...[...m.values()].map((g) => [g.t, g.ped.size, g.cant, Math.round(g.valor)])];
+      })(),
+      'Por mes': [['Mes/año (creación)', 'Pedidos', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto],
+        ...porClave((f) => fechaMes(f.creado)).sort((a, b) => a.k.localeCompare(b.k)).map((g) => [nombreMes(g.k) || g.k, g.n, g.rmv, g.serv, Math.round(g.monto), Math.round(g.montoF)])],
+      'Por mes facturación': [['Mes/año facturación', 'Pedidos'],
+        ...porClave((f) => mesFactKey(f) || (f.fechaFact ? 'Pendiente' : 'Sin consultar')).sort((a, b) => a.k.localeCompare(b.k)).map((g) => [/^\d{4}-/.test(g.k) ? nombreMes(g.k) : g.k, g.n])],
+      'Facturados por cerrar': (() => {
+        const fc = filtrar(filasTodas, Object.assign({}, fl, { estado: 'fact' }));
+        const dias = (t) => { const m = (t || '').match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/); return m ? Math.floor((Date.now() - new Date(+m[3], +m[2] - 1, +m[1])) / 864e5) : ''; };
+        return [['Pedido', 'Cliente', 'Vendedor', 'Facturado', 'FV', 'RMV', 'Etapa actual', 'Tiempo restante', 'Días desde factura', 'Monto NV'],
+          ...fc.map((f) => [f.id, f.cliente, f.vendedor, f.facturado, f.fv, f.rmv, f.proceso, f.tiempo, dias(f.facturado), f.monto != null ? Math.round(f.monto) : ''])];
+      })(),
+      'Cierre por etapa': [['Etapa actual (facturados)', 'Pedidos', 'Con remisión', 'Pedidos (códigos)'],
+        ...agrupar(filtrar(filasTodas, Object.assign({}, fl, { estado: 'fact' })), 'proceso').map((g) => [g.nombre, g.cantidad, g.conRemision, g.ids.join(', ')])],
+      'Por proceso': [['Proceso actual', 'Pedidos', 'Con remisión', 'Monto NV'],
+        ...porClave((f) => f.proceso).sort((a, b) => b.n - a.n).map((g) => [g.k, g.n, g.rmv, Math.round(g.monto)])],
+      'Detalle': [['Pedido', 'Creado', 'Facturado', 'COT', 'OTST', 'OC', 'NV', 'FV', 'RMV', 'Cliente', 'Vendedor', 'Proceso actual', 'Fecha facturación', 'Mes facturación', 'Monto NV', 'Tipo servicio', 'Códigos', etiquetaMonto, 'Estado'],
+        ...filas.map((f) => [f.id, f.creado, f.facturado, f.cot, f.otst, f.oc, f.nv, f.fv, f.rmv, f.cliente, f.vendedor, f.proceso,
+          f.fechaFact || '', f.mesFact || '', f.monto != null ? Math.round(f.monto) : '', tipoTxt(f),
+          f.itemsF.map((it) => it.codigo).join(', '), Math.round(f.montoF),
+          !f.sinFactura ? 'Facturado' : f.conRemision ? 'Por facturar (con remisión)' : 'Por facturar'])],
+    };
+  }
+
+  let filtroActual = { tipo: 'todos', mes: '', base: 'creado', estado: 'pend' };
+
+  function abrirDetalle(filas, opc = {}) {
+    document.getElementById('tm-modal')?.remove();
+    const fl = filtroActual;
+    if (opc.estado) fl.estado = opc.estado;
+    let pestana = opc.pestana ? Math.max(0, Object.keys(hojas(filas, fl)).indexOf(opc.pestana)) : 0, orden = { col: -1, asc: true };
+    const meses = (base) => [...new Set(filas.map((f) => base === 'fact' ? mesFactKey(f) : fechaMes(f.creado)).filter(Boolean))].sort().reverse();
+    const sel = 'padding:3px;margin-right:8px';
+    const modal = document.createElement('div');
+    modal.id = 'tm-modal';
+    modal.style.cssText = 'position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;font:13px Arial,sans-serif';
+    modal.innerHTML = `<div style="background:#fff;width:min(1250px,96vw);max-height:92vh;display:flex;flex-direction:column;border-radius:8px">
+      <div style="padding:10px 14px;background:#1f6fb2;color:#fff;border-radius:8px 8px 0 0;display:flex;justify-content:space-between;align-items:center">
+        <b>Detalle de pedidos</b>
+        <span><button id="tm-m-diagnv" title="Copia el HTML de una NV para revisar el monto">Diagnóstico NV</button> <button id="tm-m-excel">Exportar Excel (con filtros)</button> <button id="tm-m-cerrar">Cerrar</button></span></div>
+      <div style="padding:8px 14px;border-bottom:1px solid #eee">
+        Estado: <select id="tm-f-estado" style="${sel}"><option value="pend">Por facturar</option><option value="fact">Facturados</option><option value="todos">Todos</option></select>
+        Tipo: <select id="tm-f-tipo" style="${sel}"><option value="todos">Todos los ítems</option><option value="servicios">Solo servicios</option>
+          ${CONFIG.tiposServicio.map((t) => `<option value="${t.nombre}">${t.nombre} (${t.prefijos.join('/')})</option>`).join('')}</select>
+        Mes/año de: <select id="tm-f-base" style="${sel}"><option value="creado">Creación</option><option value="fact">Facturación</option></select>
+        <select id="tm-f-mes" style="${sel}"></select>
+        <span id="tm-f-res" style="color:#555"></span>
+      </div>
+      <div id="tm-m-tabs" style="padding:8px 14px;display:flex;gap:6px;flex-wrap:wrap"></div>
+      <div id="tm-m-cuerpo" style="padding:0 14px 14px;overflow:auto"></div></div>`;
+    document.body.appendChild(modal);
+    const $ = (q) => modal.querySelector(q);
+    const llenarMeses = () => { $('#tm-f-mes').innerHTML = '<option value="">Todos los meses</option>' + meses(fl.base).map((k) => `<option value="${k}">${nombreMes(k)}</option>`).join(''); $('#tm-f-mes').value = fl.mes; if ($('#tm-f-mes').value !== fl.mes) fl.mes = ''; };
+    $('#tm-f-estado').value = fl.estado; $('#tm-f-tipo').value = fl.tipo; $('#tm-f-base').value = fl.base; llenarMeses();
+
+    const pintar = () => {
+      const h = hojas(filas, fl), nombres = Object.keys(h);
+      $('#tm-m-tabs').innerHTML = nombres.map((p, i) => `<button data-p="${i}" style="${i === pestana ? 'font-weight:bold' : ''}">${p}</button>`).join('');
+      $('#tm-m-tabs').querySelectorAll('[data-p]').forEach((b) => { b.onclick = () => { pestana = +b.dataset.p; orden = { col: -1, asc: true }; pintar(); }; });
+      const filtradas = filtrar(filas, fl);
+      $('#tm-f-res').textContent = `${filtradas.length} pedidos · ${pesos(filtradas.reduce((a, f) => a + f.montoF, 0))}`;
+      const rows = h[nombres[pestana]], cab = rows[0];
+      let cuerpo = rows.slice(1);
+      if (orden.col >= 0) cuerpo = [...cuerpo].sort((a, b) => {
+        const x = a[orden.col], y = b[orden.col];
+        const r = (typeof x === 'number' && typeof y === 'number') ? x - y : String(x).localeCompare(String(y), 'es', { numeric: true });
+        return orden.asc ? r : -r;
+      });
+      const montos = cab.map((c, i) => /monto/i.test(c) ? i : -1).filter((i) => i >= 0);
+      $('#tm-m-cuerpo').innerHTML = `<table style="border-collapse:collapse;width:100%">
+        <thead><tr>${cab.map((c, i) => `<th data-c="${i}" style="text-align:left;border-bottom:2px solid #1f6fb2;padding:4px 6px;cursor:pointer;position:sticky;top:0;background:#fff">${esc(c)} ${orden.col === i ? (orden.asc ? '▲' : '▼') : '↕'}</th>`).join('')}</tr></thead>
+        <tbody>${cuerpo.map((r) => `<tr>${r.map((v, i) => `<td style="border-bottom:1px solid #eee;padding:4px 6px">${esc(montos.includes(i) && v !== '' ? pesos(v) : v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+      $('#tm-m-cuerpo').querySelectorAll('[data-c]').forEach((th) => { th.onclick = () => { const c = +th.dataset.c; orden = { col: c, asc: orden.col === c ? !orden.asc : true }; pintar(); }; });
+    };
+    $('#tm-f-estado').onchange = (e) => { fl.estado = e.target.value; pintar(); };
+    $('#tm-f-tipo').onchange = (e) => { fl.tipo = e.target.value; pintar(); };
+    $('#tm-f-base').onchange = (e) => { fl.base = e.target.value; fl.mes = ''; llenarMeses(); pintar(); };
+    $('#tm-f-mes').onchange = (e) => { fl.mes = e.target.value; pintar(); };
+    $('#tm-m-cerrar').onclick = () => modal.remove();
+    $('#tm-m-diagnv').onclick = async (e) => {
+      const f = filas.find((x) => x.nv && x.items && x.items.length) || filas.find((x) => x.nv);
+      if (!f) return;
+      const doc = await traerHTML(CONFIG.urlNV(f.nv));
+      const t = [...doc.querySelectorAll('table')].find((x) => /c[oó]digo|referencia/i.test(x.textContent));
+      const txt = `NV ${f.nv}\nItems leídos: ${JSON.stringify(leerItemsNV(doc).slice(0, 3))}\nMonto leído: ${leerMontoNV(doc)}\n\n` + (t ? t.outerHTML.slice(0, 8000) : doc.body.innerHTML.slice(0, 8000));
+      await navigator.clipboard.writeText(txt);
+      e.target.textContent = '¡Copiado! Pégalo en el chat';
+    };
+    $('#tm-m-excel').onclick = () => exportarExcel(filas, fl);
+    modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
+    pintar();
+  }
+
+  // ---------- Exportar a Excel ----------
+  function exportarExcel(filas, fl = filtroActual) {
+    if (typeof XLSX === 'undefined') { alert('No se cargó la librería de Excel. Revisa la línea @require del script.'); return; }
+    const libro = XLSX.utils.book_new();
+    for (const [nombre, rows] of Object.entries(hojas(filas, fl))) {
+      const hoja = XLSX.utils.aoa_to_sheet(rows);
+      hoja['!cols'] = rows[0].map((c) => ({ wch: Math.max(12, c.length + 2) }));
+      XLSX.utils.book_append_sheet(libro, hoja, nombre);
+    }
+    const d = new Date();
+    XLSX.writeFile(libro, `pedidos_por_facturar_${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.xlsx`);
+  }
+
+  // Re-lee la tabla cuando la página cambia (filtros, paginación, AJAX)
+  let t;
+  new MutationObserver((muts) => {
+    if (muts.every((m) => panel.contains(m.target) || document.getElementById('tm-modal')?.contains(m.target))) return;
+    clearTimeout(t); t = setTimeout(render, 500);
+  }).observe(document.body, { childList: true, subtree: true });
+  render();
+  actualizarMetaMes();
+  setInterval(actualizarMetaMes, CONFIG.refrescarMetaCadaMin * 60e3);
+})();
