@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Cola de Llamadas Sync - Hanna Colombia
 // @namespace    https://intranet.hannacolombia.com/
-// @version      0.7.1
-// @description  Conecta la intranet con la app de Servicio Técnico (módulo Llamadas). En el Libro de Trabajo: envía la lista "Esperando Llamada Seguimiento Diagnóstico" (y la relee cada 10 min con cualquier pestaña de la intranet abierta). En el formulario "Llamada de Seguimiento Diagnóstico": fecha sugerida con la carga real del equipo, calendario con festivos, mensajes rápidos compartidos, avisos de prioritaria y de quién está llamando, llamada agrupada por cliente, avisos de la cotización en SGV (cerrada o con seguimiento del asesor), resultado de la llamada al reprogramar (contestó, no contesta, buzón o gestionado por otro; con aviso de intentos seguidos sin respuesta y reintento al siguiente día hábil) y registro de la llamada en la bitácora al dar Continuar. Lee las «Acciones sobre cotización en SGV» de cada OTST (al abrirla y en segundo plano). Módulo Diagnósticos: cada 10 min lee la lista de OTST en «Diagnóstico» y «Regularización de Morosidad» (deja el filtro de la lista como estaba) y las fichas de esas OTST (equipos y fecha real del diagnóstico). Nunca presiona Continuar por ti (salvo el cierre automático del grupo, si lo activas en la app). En el reporte "Facturación Servicio Técnico In-situ": envía la facturación del mes a Indicadores (y la relee cada 15 min).
+// @version      0.8.0
+// @description  Conecta la intranet con la app de Servicio Técnico (módulo Llamadas). En el Libro de Trabajo: envía la lista "Esperando Llamada Seguimiento Diagnóstico" completa (y la relee cada 10 min con cualquier pestaña de la intranet abierta; si tu Libro está en «Sólo items de hoy», pide «Todos los items» y lo deja como estaba). En el formulario "Llamada de Seguimiento Diagnóstico": fecha sugerida con la carga real del equipo, calendario con festivos, mensajes rápidos compartidos, avisos de prioritaria y de quién está llamando, llamada agrupada por cliente, avisos de la cotización en SGV (cerrada o con seguimiento del asesor), resultado de la llamada al reprogramar (contestó, no contesta, buzón o gestionado por otro; con aviso de intentos seguidos sin respuesta y reintento al siguiente día hábil) y registro de la llamada en la bitácora al dar Continuar. Lee las «Acciones sobre cotización en SGV» de cada OTST (al abrirla y en segundo plano). Módulo Diagnósticos: cada 10 min lee la lista de OTST en «Diagnóstico» y «Regularización de Morosidad» (deja el filtro de la lista como estaba) y las fichas de esas OTST (equipos y fecha real del diagnóstico). Nunca presiona Continuar por ti (salvo el cierre automático del grupo, si lo activas en la app). En el reporte "Facturación Servicio Técnico In-situ": envía la facturación del mes a Indicadores (y la relee cada 15 min).
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/*
 // @grant        GM_xmlhttpRequest
@@ -29,7 +29,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.7.1';
+  const VERSION = '0.8.0';
   const ENDPOINT = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/llamadas-sync';
   const ENDPOINT_DIAG = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/diagnosticos-sync';
   const URL_LIBRO = '/stecnico/libro_trabajo';
@@ -42,6 +42,7 @@
 
   const G = {
     token: 'hll_token', ultima: 'hll_ultima_lectura', bloqueo: 'hll_bloqueo', estado: 'hll_estado',
+    libroModo: 'hll_libro_modo',      // 'today' = una lectura dejó el Libro en «Todos los items» y falta devolverlo
     pendientes: 'hll_pendientes',     // llamadas registradas aún no confirmadas por la app
     grupo: 'hll_grupo_aviso',         // llamada agrupada en curso: OTST que faltan por registrar
     factUltima: 'hll_fact_ultima',    // última lectura del reporte de facturación (segundo plano)
@@ -163,6 +164,8 @@
   // Completa = hay alguna fecha distinta de hoy Y el número del encabezado
   // "Esperando Llamada Seguimiento Diagnóstico (N)" (si se encuentra) coincide con
   // las filas leídas. Ante la duda es parcial, que nunca marca salidas.
+  // soloHoy = todas las fechas son de hoy (o no hay filas): la sesión está en «Sólo
+  // items de hoy» y vale la pena pedir «Todos los items» (leerLibroFresco).
   function totalDeclarado(doc) {
     const m = (doc.body ? doc.body.textContent : '').match(/Esperando Llamada Seguimiento Diagn\S*\s*\((\d+)\)/i);
     return m ? +m[1] : null;
@@ -177,10 +180,10 @@
     const modo = completa ? 'Todos los items (detectado)'
       : !cuadra ? `Parcial: ${filas.length} de ${declarado} filas`
       : 'Sólo items de hoy (detectado)';
-    return { modo, completa };
+    return { modo, completa, soloHoy: fueraDeHoy === 0 };
   }
 
-  // { filas, vacia, modo, completa } o lanza error si la página no es la esperada
+  // { filas, vacia, modo, completa, soloHoy } o lanza error si la página no es la esperada
   function leerDocumento(doc) {
     const t = tablaLlamadas(doc);
     if (t) {
@@ -188,9 +191,73 @@
       return { filas, vacia: false, ...deducirModo(doc, filas) };
     }
     if (/Esperando Llamada Seguimiento Diagn/i.test(doc.body ? doc.body.textContent : '')) {
-      return { filas: [], vacia: true, modo: 'Lista vacía', completa: false };
+      return { filas: [], vacia: true, modo: 'Lista vacía', completa: false, soloHoy: true };
     }
     throw new Error('no se encontró la lista (¿se cerró la sesión de la intranet?)');
+  }
+
+  // ── Filtro «Modo» del Libro (formulario stecnico-libro-trabajo) ──
+  // Se envía como lo hace el botón Filtrar; el modo queda en la sesión de la intranet.
+  const CAMPO_MODO = 'stecnico_libro_trabajo_modo'; // all = «Todos los items», today = «Sólo items de hoy»
+  const formLibro = (doc) => doc.getElementById('stecnico-libro-trabajo')
+    || [...doc.forms].find((f) => f.elements[CAMPO_MODO]) || null;
+
+  async function filtrarLibro(form, modo) {
+    const datos = new URLSearchParams(new FormData(form));
+    datos.set(CAMPO_MODO, modo);
+    datos.set('op', 'Filtrar');
+    const destino = new URL(form.getAttribute('action') || URL_LIBRO, location.origin).href;
+    return aDoc(await pedirIntranet(destino, { method: 'POST', body: datos }));
+  }
+
+  async function devolverLibroAHoy(form) {
+    try { await filtrarLibro(form, 'today'); GM_setValue(G.libroModo, null); }
+    catch (e) { /* queda pendiente: lo devuelve la próxima lectura */ }
+  }
+
+  // Lee el Libro desde la intranet (no de la pestaña abierta). Si la sesión está en
+  // «Sólo items de hoy», la lectura sería parcial: no marca las OTST que salieron ni
+  // ve las reprogramadas a otro día, y la cola de la app se queda vieja. Entonces
+  // pide «Todos los items», lee y deja el filtro como estaba. Si algo de eso falla,
+  // se queda con la lectura parcial (como antes).
+  async function leerLibroFresco() {
+    const doc = await aDoc(await pedirIntranet(URL_LIBRO));
+    const l = leerDocumento(doc);
+    const devolver = GM_getValue(G.libroModo, null) === 'today';
+    if (l.completa ? !devolver : !l.soloHoy) return l;
+    const form = formLibro(doc);
+    if (!form) return l;
+    if (l.completa) {
+      // Una lectura anterior se cortó con el filtro cambiado: se devuelve a «Sólo items de hoy»
+      await devolverLibroAHoy(form);
+      return l;
+    }
+    GM_setValue(G.libroModo, 'today');
+    let todo = null;
+    let formFinal = form;
+    try {
+      const doc2 = await filtrarLibro(form, 'all');
+      formFinal = formLibro(doc2) || form;
+      todo = leerDocumento(doc2);
+    } catch (e) {
+      if (e instanceof TypeError) throw e; // corte de red o cambio de página: lo devuelve la próxima lectura
+    }
+    await devolverLibroAHoy(formFinal);
+    return todo && todo.completa ? { ...todo, modo: 'Todos los items (pedido por el script)' } : l;
+  }
+
+  // La lista de la pestaña abierta solo se usa si se cargó hace poco. Una página que
+  // lleva horas abierta, enviada como lectura completa (clic en el indicador o desde
+  // el menú), revertía fechas ya reprogramadas, sacaba de la cola las OTST que
+  // entraron después y devolvía a la cola las que ya habían salido, sin su atribución.
+  const CARGADA = Date.now();
+  const PAGINA_FRESCA_MS = 2 * 60 * 1000;
+  async function lecturaDelLibro() {
+    if (ES_LIBRO && Date.now() - CARGADA < PAGINA_FRESCA_MS) {
+      const l = leerDocumento(document);
+      if (l.completa || !l.soloHoy) return l;
+    }
+    return leerLibroFresco();
   }
 
   // ─────────────────────────────────────────────
@@ -228,8 +295,9 @@
     pintar();
   }
 
-  async function sincronizar(doc, forzar = false) {
-    const { filas, vacia, modo, completa } = leerDocumento(doc);
+  // lectura = { filas, vacia, modo, completa } (leerDocumento / lecturaDelLibro)
+  async function sincronizar(lectura, forzar = false) {
+    const { filas, vacia, modo, completa } = lectura;
     if (forzar && !completa) throw new Error(`para forzar, la lista debe estar completa (${modo})`);
     let r;
     try {
@@ -246,12 +314,24 @@
       ok: true,
       texto: completa
         ? `${r.total} OTST enviadas (+${r.entraron} / −${r.salieron})`
-        : `${r.total} OTST enviadas como parcial (${modo}). Para la cola completa pon Modo en «Todos los items» y dale Filtrar`,
+        : `${r.total} OTST enviadas como parcial (${modo}): no marca las que salieron. Si se repite, recarga el Libro de Trabajo`,
     });
     // Con la cola al día, leer SGV de inmediato (primero las OTST que acaban de entrar)
     setTimeout(() => quizasLeerSgv(true), 3000);
     return r;
   }
+
+  // La próxima lectura (de esta u otra pestaña) en 2 min, no en 10
+  const reintentarLibroPronto = () => GM_setValue(G.ultima, Date.now() - CADA_MS + 2 * 60 * 1000);
+
+  // Si la persona cambia de página a mitad de la lectura, el navegador corta las
+  // peticiones («Failed to fetch»): otra pestaña la retoma pronto.
+  let leyendoLibro = false;
+  window.addEventListener('pagehide', () => {
+    if (!leyendoLibro) return;
+    GM_setValue(G.bloqueo, 0);
+    reintentarLibroPronto();
+  });
 
   // Lectura en segundo plano: una sola pestaña a la vez, y solo si ya pasó el intervalo
   async function quizasReleer() {
@@ -261,13 +341,15 @@
     if (ahora - GM_getValue(G.bloqueo, 0) < BLOQUEO_MS) return;
     GM_setValue(G.bloqueo, ahora);
     GM_setValue(G.ultima, ahora); // si falla (sesión cerrada…), no se reintenta hasta el próximo intervalo
+    leyendoLibro = true;
     try {
-      const r = await fetch(URL_LIBRO, { credentials: 'same-origin' });
-      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-      await sincronizar(doc);
+      await sincronizar(await leerLibroFresco());
     } catch (e) {
-      guardarEstado({ ok: false, texto: e.message });
+      const corte = e instanceof TypeError; // fetch cortado: cambio de página o red
+      if (corte) reintentarLibroPronto();
+      guardarEstado({ ok: false, texto: corte ? 'la lectura se cortó (¿cambiaste de página?) · se reintenta en 2 min' : e.message });
     } finally {
+      leyendoLibro = false;
       GM_setValue(G.bloqueo, 0);
     }
   }
@@ -303,10 +385,12 @@
         + linea(s) + linea(GM_getValue(G.diagEstado, null)) + linea(GM_getValue(G.fichasEstado, null));
   }
 
-  async function enviarEstaPagina(forzar = false) {
+  // Desde el Libro de Trabajo (al abrirlo, clic en el indicador o menú). Si la página
+  // lleva rato abierta, se lee de nuevo de la intranet (lecturaDelLibro).
+  async function enviarEstaPagina(forzar = false, lectura = null) {
     guardarEstado({ ok: true, texto: 'enviando…' });
     try {
-      await sincronizar(document, forzar);
+      await sincronizar(lectura || await lecturaDelLibro(), forzar);
     } catch (e) {
       guardarEstado({ ok: false, texto: e.message });
     }
@@ -1982,14 +2066,15 @@
   });
 
   // Para cuando la cola sí bajó de golpe (p. ej. cierre masivo) y el servidor rechazó la lectura
-  GM_registerMenuCommand('Forzar envío (la cola sí bajó)', () => {
-    if (!ES_LIBRO) { alert('Abre el Libro de Trabajo con Modo «Todos los items» y vuelve a usar esta opción.'); return; }
+  GM_registerMenuCommand('Forzar envío (la cola sí bajó)', async () => {
+    if (!ES_LIBRO) { alert('Abre el Libro de Trabajo y vuelve a usar esta opción.'); return; }
+    // Si la página lleva rato abierta se lee de nuevo: el conteo que se confirma es el actual
     let lectura;
-    try { lectura = leerDocumento(document); } catch (e) { alert(`No se pudo leer la lista: ${e.message}`); return; }
-    if (!lectura.completa) { alert(`La lista no parece completa (${lectura.modo}). Cambia Modo a «Todos los items», dale Filtrar y vuelve a intentarlo.`); return; }
+    try { lectura = await lecturaDelLibro(); } catch (e) { alert(`No se pudo leer la lista: ${e.message}`); return; }
+    if (!lectura.completa) { alert(`La lista no parece completa (${lectura.modo}). Recarga el Libro de Trabajo, pon Modo en «Todos los items», dale Filtrar y vuelve a intentarlo.`); return; }
     const n = lectura.filas.length;
     if (!confirm(`Se enviarán ${n} OTST como la cola completa. Las que no estén en esta lista se marcarán como salidas. ¿Continuar?`)) return;
-    enviarEstaPagina(true);
+    enviarEstaPagina(true, lectura);
   });
 
   GM_registerMenuCommand('Indicadores: enviar la facturación ahora', () => {
