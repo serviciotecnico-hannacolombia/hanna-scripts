@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pedidos sin factura – conteo, montos y Excel
 // @namespace    automatizaciones-pedidos
-// @version      1.1
+// @version      1.2
 // @description  Libro de trabajo: conteo de pedidos sin factura, montos, meta y Excel; y filtros, orden y enlaces a la OT en "Cotizaciones abiertas".
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/stecnico/libro_trabajo*
@@ -43,6 +43,7 @@ try {
     ],
     consultasEnParalelo: 3,
     cacheHoras: 12,
+    borrarCacheDias: 7,    // olvida los pedidos que ya no están en la tabla y llevan estos días sin consultarse
     colorSinFactura: '#fff3cd',
     colorConRemision: '#d4edda',
     // Meta del mes: se lee del reporte "Facturación de Mantenimientos" (filas Meta y Venta, columna del mes actual)
@@ -54,7 +55,7 @@ try {
   };
   // ==============================================================
 
-  const LS_META = 'tm_meta_pedidos', LS_META_TIPO = 'tm_meta_tipo', LS_CACHE = 'tm_cache_pedidos_v12';
+  const LS_CACHE = 'tm_cache_pedidos_v12';
   const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
 
   const esVacio = (v) => { const t = (v || '').trim(); return t === '' || t === '-' || t === '--'; };
@@ -80,6 +81,13 @@ try {
   const vigente = (c) => c && (Date.now() - c.t) < CONFIG.cacheHoras * 3600e3;
   // Una consulta con error o sin datos no cuenta como hecha: se reintenta en la siguiente consulta
   const incompleta = (c) => !c || c.error || !c.fechaFact || c.fechaFact === 'Error' || c.fechaFact === 'Sin dato';
+
+  function limpiarCache(filas) {
+    const enTabla = new Set(filas.map((f) => f.id)), limite = Date.now() - CONFIG.borrarCacheDias * 864e5;
+    for (const id of Object.keys(cache)) if (!enTabla.has(id) && !(cache[id]?.t > limite)) delete cache[id];
+  }
+  // Cachés de versiones anteriores del script
+  Object.keys(localStorage).filter((k) => k.startsWith('tm_cache_pedidos_v') && k !== LS_CACHE).forEach((k) => localStorage.removeItem(k));
 
   // ---------- Lectura de la tabla principal ----------
   // Texto de un encabezado sin botones/filtros/íconos que otros scripts le agreguen
@@ -264,6 +272,16 @@ try {
     const faltaNV = (f) => { const c = cache[f.id]; return necesitaNV(f) && (!c.items || c.monto == null); };
     const tareas = filas.filter((f) => forzar || !vigente(cache[f.id]) || incompleta(cache[f.id]) || faltaNV(f));
     let hechas = 0, errores = 0, sesion = false;
+    // Varios pedidos pueden compartir la NV: se descarga una sola vez por consulta
+    const nvs = new Map();
+    const leerNV = async (nv) => {
+      const d = await traerHTML(CONFIG.urlNV(nv));
+      const items = leerItemsNV(d);
+      let monto = leerMontoNV(d);
+      if (monto == null && items.length) monto = items.reduce((a, it) => a + it.valor, 0);
+      return { items, monto };
+    };
+    const pedirNV = (nv) => { if (!nvs.has(nv)) nvs.set(nv, leerNV(nv)); return nvs.get(nv); };
     const trabajar = async () => {
       while (tareas.length) {
         const f = tareas.shift();
@@ -273,13 +291,8 @@ try {
           try { Object.assign(c, leerFechaFacturacion(await traerHTML(CONFIG.urlPedido(f.id)))); }
           catch (e) { if (e.sesion) throw e; c.error = true; if (!c.fechaFact) { c.fechaFact = 'Error'; c.mesFact = 'Error'; } }
           if (necesitaNV(f)) {
-            try {
-              const d = await traerHTML(CONFIG.urlNV(f.nv));
-              const items = leerItemsNV(d);
-              let monto = leerMontoNV(d);
-              if (monto == null && items.length) monto = items.reduce((a, it) => a + it.valor, 0);
-              c.items = items; c.monto = monto;
-            } catch (e) { if (e.sesion) throw e; c.error = true; }
+            try { Object.assign(c, await pedirNV(f.nv)); }
+            catch (e) { if (e.sesion) throw e; c.error = true; }
           }
         } catch (e) { sesion = true; tareas.length = 0; return; } // sesión vencida: se detiene sin guardar nada de este pedido
         cache[f.id] = c;
@@ -289,6 +302,7 @@ try {
       }
     };
     await Promise.all(Array.from({ length: CONFIG.consultasEnParalelo }, trabajar));
+    limpiarCache(filas);
     guardarCache();
     return { errores, sesion };
   }
@@ -310,7 +324,9 @@ try {
   let metaMes = null; // { mes, meta, venta, hora } o { error }
   let carritoPct = null, celebrar = null, subida = null, pisosMostrados = null;
 
+  let ultimaMeta = 0;
   async function actualizarMetaMes() {
+    ultimaMeta = Date.now();
     try {
       const doc = await traerHTML(CONFIG.urlReporteMeta);
       const mesActual = MESES[new Date().getMonth()].toLowerCase();
@@ -608,6 +624,7 @@ try {
 
   const redondo = (n) => Math.round(n * 100) / 100;
 
+  // Cada hoja es una función: se calcula solo cuando se muestra o se exporta
   function hojas(filasTodas, fl) {
     const filas = filtrar(filasTodas, fl);
     const tipoTxt = (f) => [...new Set(f.itemsF.filter((it) => it.servicio).map((it) => it.tipo || tipoDe(it.codigo)))].join(', ');
@@ -623,10 +640,10 @@ try {
     };
     const etiquetaMonto = fl.tipo === 'todos' ? 'Monto ítems' : `Monto ${fl.tipo}`;
     return {
-      'Por vendedor': [['Vendedor', 'Pedidos', 'NV distintas', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto, 'Números de NV', 'NV repetidas'],
+      'Por vendedor': () => [['Vendedor', 'Pedidos', 'NV distintas', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto, 'Números de NV', 'NV repetidas'],
         ...porClave((f) => f.vendedor).sort((a, b) => b.n - a.n).map((g) => [g.k, g.n, g.nvs.size, g.rmv, g.serv, Math.round(g.monto), Math.round(g.montoF),
           [...g.nvs.keys()].join(', '), [...g.nvs].filter(([, v]) => v > 1).map(([nv, v]) => `${nv} (x${v})`).join(', ')])],
-      'NV repetidas': (() => {
+      'NV repetidas': () => {
         const m = new Map();
         for (const f of filtrar(filasTodas, Object.assign({}, fl, { estado: 'todos' }))) {
           if (!f.nv || f.vecesNV < 2) continue;
@@ -635,8 +652,8 @@ try {
         }
         return [['NV', 'Veces repetida', 'Pedidos', 'Pedidos sin factura', 'Cliente', 'Vendedor', 'Monto NV'],
           ...[...m.values()].sort((a, b) => b.ped.length - a.ped.length).map((g) => [g.nv, g.ped.length, g.ped.join(', '), g.pend, g.cliente, g.vendedor, g.monto != null ? Math.round(g.monto) : ''])];
-      })(),
-      'Códigos NV': (() => {
+      },
+      'Códigos NV': () => {
         const m = new Map();
         for (const f of filas) for (const it of f.itemsF) {
           const g = m.get(it.codigo) || { codigo: it.codigo, desc: it.descripcion, tipo: it.servicio ? (it.tipo || tipoDe(it.codigo)) : 'No es servicio', cant: 0, valor: 0, ped: new Set() };
@@ -645,8 +662,8 @@ try {
         return [['Código', 'Descripción', 'Tipo', 'Cantidad', 'Monto', 'N° pedidos', 'Pedidos'],
           ...[...m.values()].sort((a, b) => a.tipo.localeCompare(b.tipo) || b.cant - a.cant)
             .map((g) => [g.codigo, g.desc, g.tipo, redondo(g.cant), Math.round(g.valor), g.ped.size, [...g.ped].join(', ')])];
-      })(),
-      'Por tipo de servicio': (() => {
+      },
+      'Por tipo de servicio': () => {
         const m = new Map();
         for (const f of filas) for (const it of f.itemsF.filter((x) => x.servicio)) {
           const t = it.tipo || tipoDe(it.codigo);
@@ -654,33 +671,34 @@ try {
           g.cant += it.cantidad * f.peso; g.valor += it.valor * f.peso; g.ped.add(f.id); m.set(t, g);
         }
         return [['Tipo', 'Pedidos', 'Cantidad de ítems', 'Monto'], ...[...m.values()].map((g) => [g.t, g.ped.size, redondo(g.cant), Math.round(g.valor)])];
-      })(),
-      'Por mes': [['Mes/año (creación)', 'Pedidos', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto],
+      },
+      'Por mes': () => [['Mes/año (creación)', 'Pedidos', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto],
         ...porClave((f) => fechaMes(f.creado)).sort((a, b) => a.k.localeCompare(b.k)).map((g) => [nombreMes(g.k) || g.k, g.n, g.rmv, g.serv, Math.round(g.monto), Math.round(g.montoF)])],
-      'Por mes facturación': [['Mes/año facturación', 'Pedidos'],
+      'Por mes facturación': () => [['Mes/año facturación', 'Pedidos'],
         ...porClave((f) => mesFactKey(f) || (f.fechaFact ? 'Pendiente' : 'Sin consultar')).sort((a, b) => a.k.localeCompare(b.k)).map((g) => [/^\d{4}-/.test(g.k) ? nombreMes(g.k) : g.k, g.n])],
-      'Facturados por cerrar': (() => {
+      'Facturados por cerrar': () => {
         const fc = filtrar(filasTodas, Object.assign({}, fl, { estado: 'fact' }));
         const dias = (t) => { const m = (t || '').match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/); return m ? Math.floor((Date.now() - new Date(+m[3], +m[2] - 1, +m[1])) / 864e5) : ''; };
         return [['Pedido', 'Cliente', 'Vendedor', 'Facturado', 'FV', 'RMV', 'Etapa actual', 'Tiempo restante', 'Días desde factura', 'Monto NV'],
           ...fc.map((f) => [f.id, f.cliente, f.vendedor, f.facturado, f.fv, f.rmv, f.proceso, f.tiempo, dias(f.facturado), f.monto != null ? Math.round(f.monto) : ''])];
-      })(),
-      'Cierre por etapa': [['Etapa actual (facturados)', 'Pedidos', 'Con remisión', 'Pedidos (códigos)'],
+      },
+      'Cierre por etapa': () => [['Etapa actual (facturados)', 'Pedidos', 'Con remisión', 'Pedidos (códigos)'],
         ...agrupar(filtrar(filasTodas, Object.assign({}, fl, { estado: 'fact' })), 'proceso').map((g) => [g.nombre, g.cantidad, g.conRemision, g.ids.join(', ')])],
-      'Por proceso': [['Proceso actual', 'Pedidos', 'Con remisión', 'Monto NV'],
+      'Por proceso': () => [['Proceso actual', 'Pedidos', 'Con remisión', 'Monto NV'],
         ...porClave((f) => f.proceso).sort((a, b) => b.n - a.n).map((g) => [g.k, g.n, g.rmv, Math.round(g.monto)])],
-      'Productos por NV': (() => {
-        const vistas = new Set(), out = [['NV', 'Pedido(s)', 'Cliente', 'Vendedor', 'Código', 'Descripción', 'Tipo', 'Cantidad', 'Precio unit.', 'D%', 'Monto línea']];
+      'Productos por NV': () => {
+        const vistas = new Set(), pedidosDe = new Map(), out = [['NV', 'Pedido(s)', 'Cliente', 'Vendedor', 'Código', 'Descripción', 'Tipo', 'Cantidad', 'Precio unit.', 'D%', 'Monto línea']];
+        for (const f of filas) if (f.nv) pedidosDe.set(f.nv, [...(pedidosDe.get(f.nv) || []), f.id]);
         for (const f of filas) {
           if (!f.nv || vistas.has(f.nv)) continue; // una NV repetida se lista una sola vez
           vistas.add(f.nv);
-          const peds = filas.filter((x) => x.nv === f.nv).map((x) => x.id).join(', ');
+          const peds = pedidosDe.get(f.nv).join(', ');
           for (const it of f.itemsF) out.push([f.nv, peds, f.cliente, f.vendedor, it.codigo, it.descripcion, it.servicio ? (it.tipo || tipoDe(it.codigo)) : 'Producto',
             it.cantidad, it.precio != null ? Math.round(it.precio) : '', it.dcto ?? '', Math.round(it.valor)]);
         }
         return out;
-      })(),
-      'Detalle': [['Pedido', 'Creado', 'Facturado', 'COT', 'OTST', 'OC', 'NV', 'Veces NV', 'FV', 'RMV', 'Cliente', 'Vendedor', 'Proceso actual', 'Fecha facturación', 'Mes facturación', 'Monto NV', 'Tipo servicio', 'Códigos', 'Cantidad ítems', 'Cantidad servicios', etiquetaMonto, 'Estado'],
+      },
+      'Detalle': () => [['Pedido', 'Creado', 'Facturado', 'COT', 'OTST', 'OC', 'NV', 'Veces NV', 'FV', 'RMV', 'Cliente', 'Vendedor', 'Proceso actual', 'Fecha facturación', 'Mes facturación', 'Monto NV', 'Tipo servicio', 'Códigos', 'Cantidad ítems', 'Cantidad servicios', etiquetaMonto, 'Estado'],
         ...filas.map((f) => [f.id, f.creado, f.facturado, f.cot, f.otst, f.oc, f.nv, f.vecesNV > 1 ? `${f.vecesNV} (repetida)` : f.vecesNV, f.fv || '(vacía)', f.rmv, f.cliente, f.vendedor, f.proceso,
           f.fechaFact || '', f.mesFact || '', f.monto != null ? Math.round(f.monto) : '', tipoTxt(f),
           f.itemsF.map((it) => `${it.codigo} (x${it.cantidad})`).join(', '), f.itemsF.reduce((a, it) => a + it.cantidad, 0),
@@ -735,7 +753,7 @@ try {
       const filtradas = filtrar(filas, fl);
       const cob = cobertura(filas, fl);
       $('#tm-f-res').textContent = `${filtradas.length} pedidos · ${pesos(filtradas.reduce((a, f) => a + f.montoF, 0))}` + (cob.con < cob.total ? ` · ⚠ montos de ${cob.con} de ${cob.total}` : '');
-      const rows = h[nombres[pestana]], cab = rows[0];
+      const rows = h[nombres[pestana]](), cab = rows[0];
       let cuerpo = rows.slice(1);
       if (orden.col >= 0) cuerpo = [...cuerpo].sort((a, b) => {
         const x = a[orden.col], y = b[orden.col];
@@ -752,8 +770,9 @@ try {
     $('#tm-f-tipo').onchange = (e) => { fl.tipo = e.target.value; pintar(); };
     $('#tm-f-base').onchange = (e) => { fl.base = e.target.value; fl.mes = ''; llenarMeses(); pintar(); };
     $('#tm-f-mes').onchange = (e) => { fl.mes = e.target.value; pintar(); };
+    let esperaBuscar;
     $('#tm-f-buscar').value = fl.buscar || '';
-    $('#tm-f-buscar').oninput = (e) => { fl.buscar = e.target.value.trim(); pintar(); };
+    $('#tm-f-buscar').oninput = (e) => { fl.buscar = e.target.value.trim(); clearTimeout(esperaBuscar); esperaBuscar = setTimeout(pintar, 200); };
     $('#tm-m-cerrar').onclick = () => modal.remove();
     $('#tm-m-diagnv').onclick = async (e) => {
       const f = filas.find((x) => x.nv && x.items && x.items.length) || filas.find((x) => x.nv);
@@ -781,7 +800,8 @@ try {
       ['Búsqueda', fl.buscar || '(ninguna)'],
       ['Pedidos con montos leídos', `${cob.con} de ${cob.total}`],
       ['Aviso', cob.con < cob.total ? 'Montos incompletos: los pedidos sin leer suman $0' : 'Montos completos']];
-    for (const [nombre, rows] of Object.entries(Object.assign({ 'Filtros y avisos': resumen }, hojas(filas, fl)))) {
+    for (const [nombre, calcular] of Object.entries(Object.assign({ 'Filtros y avisos': () => resumen }, hojas(filas, fl)))) {
+      const rows = calcular();
       const hoja = XLSX.utils.aoa_to_sheet(rows);
       hoja['!cols'] = rows[0].map((c) => ({ wch: Math.max(12, c.length + 2) }));
       XLSX.utils.book_append_sheet(libro, hoja, nombre);
@@ -799,7 +819,10 @@ try {
   }).observe(document.body, { childList: true, subtree: true });
   render();
   actualizarMetaMes();
-  setInterval(actualizarMetaMes, CONFIG.refrescarMetaCadaMin * 60e3);
+  // Con la pestaña en segundo plano no se consulta; al volver, se actualiza si ya tocaba
+  const cadaMeta = CONFIG.refrescarMetaCadaMin * 60e3;
+  setInterval(() => { if (!document.hidden) actualizarMetaMes(); }, cadaMeta);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - ultimaMeta >= cadaMeta) actualizarMetaMes(); });
 })();
 } catch (e) { console.error('[Pedidos]', e); }
 
