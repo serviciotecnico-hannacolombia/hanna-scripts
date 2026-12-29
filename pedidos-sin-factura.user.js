@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pedidos sin factura – conteo, montos y Excel
 // @namespace    automatizaciones-pedidos
-// @version      1.4
+// @version      1.5
 // @description  Libro de trabajo: conteo de pedidos sin factura, montos, meta y Excel; y filtros y orden en "Pedidos con OTST" y "Cotizaciones abiertas", con enlaces a la OT.
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/stecnico/libro_trabajo*
@@ -26,6 +26,11 @@ const REGLAS_PEDIDO = {
   listoParaFacturar: (f) => /^facturaci[oó]n/i.test(f.proceso),
   // Alertas por días desde la creación del pedido
   diasAlerta: 30, diasCritico: 90,
+  // Fondo de la fila
+  colorSinFactura: '#fff3cd', colorConRemision: '#d4edda',
+  colorPorCerrar: '#e8e0f5', // facturados que siguen en la tabla (por cerrar)
+  // Borde izquierdo de los pendientes antiguos
+  colorAlerta: '#f0ad4e', colorCritico: '#d9534f',
 };
 const esVacio = (v) => { const t = (v || '').trim(); return t === '' || t === '-' || t === '--'; };
 // Fechas de la tabla: dd.mm.aaaa, dd/mm/aaaa o dd-mm-aaaa
@@ -45,8 +50,7 @@ try {
       nv: 'NV', fv: 'FV', rmv: 'RMV', cliente: 'Cliente', vendedor: 'Vendedor', proceso: 'Proceso Actual', tiempo: 'Tiempo Restante' },
     urlNV: (nv) => `/basefunctions/documentos/view?tipo=NV&NUMERO=${nv}`,
     urlPedido: (id) => `/sgp/item/${id}`,
-    ...REGLAS_PEDIDO, // sinFactura, conRemision, listoParaFacturar, diasAlerta y diasCritico: se cambian arriba
-    colorAlerta: '#f0ad4e', colorCritico: '#d9534f',
+    ...REGLAS_PEDIDO, // sinFactura, conRemision, listoParaFacturar, días de alerta y colores: se cambian arriba
     // ¿A qué pedidos se les consulta el monto en la NV? 'sin_factura' o 'todos'
     consultarMontoDe: 'sin_factura',
     // Códigos de producto que cuentan para la meta de servicios (empiezan por…)
@@ -60,14 +64,11 @@ try {
     consultasEnParalelo: 3,
     cacheHoras: 12,
     borrarCacheDias: 7,    // olvida los pedidos que ya no están en la tabla y llevan estos días sin consultarse
-    colorSinFactura: '#fff3cd',
-    colorConRemision: '#d4edda',
     // Meta del mes: se lee del reporte "Facturación de Mantenimientos" (filas Meta y Venta, columna del mes actual)
     urlReporteMeta: '/sgv/reportes/facturacion_mantenimientos',
     refrescarMetaCadaMin: 5,
     animacion: 'edificio', // 'edificio' o 'carrito'
     pisosEdificio: 10,     // cada piso = 10% de la meta
-    colorPorCerrar: '#e8e0f5',   // facturados que siguen en la tabla (por cerrar)
   };
   // ==============================================================
 
@@ -1083,6 +1084,10 @@ try {
     .tm-filtros input.tm-valor { width:95px; }
     .tm-filtros .tm-aviso { color:#a15c00; flex-basis:100%; }
     .tm-filtros .tm-aviso:empty { display:none; }
+    .tm-leyenda { flex-basis:100%; display:flex; flex-wrap:wrap; gap:4px 14px; align-items:center; color:#444; }
+    .tm-leyenda span { display:inline-flex; gap:5px; align-items:center; }
+    .tm-leyenda i { display:inline-block; width:16px; height:12px; border:1px solid #bbb; box-sizing:border-box; }
+    .tm-leyenda i.tm-borde { width:5px; height:14px; border:0; }
     .tm-ordenable { cursor:pointer; }
     .tm-ordenable:hover { text-decoration:underline; }
     .tm-ordenable::after { content:' ↕'; color:#9db4c6; font-weight:normal; }
@@ -1107,7 +1112,7 @@ try {
     barra.innerHTML = `${op.campos}
       <button type="button">Limpiar</button>
       <b class="tm-cuenta"></b>
-      <span class="tm-aviso"></span>`;
+      <span class="tm-aviso"></span>${op.leyenda || ''}`;
     const campos = [...barra.querySelectorAll('[data-f]')];
     campos.forEach((c) => { filtro[c.dataset.f] = ''; });
     const cambio = (e) => {
@@ -1278,7 +1283,15 @@ try {
       <label>Vendedor <select data-f="vendedor"></select></label>
       <label>Remisión <select data-f="remision"><option value="">Todas</option><option value="con">Con RMV</option><option value="sin">Sin RMV</option></select></label>
       <label>Plazo <select data-f="plazo"><option value="">Todos</option><option value="tarde">Atrasados</option><option value="bien">A tiempo</option></select></label>
-      <label>Creado hace <select data-f="dias"><option value="">Todos</option><option value="${REGLAS_PEDIDO.diasAlerta}">Más de ${REGLAS_PEDIDO.diasAlerta} días</option><option value="${REGLAS_PEDIDO.diasCritico}">Más de ${REGLAS_PEDIDO.diasCritico} días</option></select></label>`,
+      <label title="Días desde la columna Creado">Creado hace <select data-f="dias"><option value="">Todos</option><option value="${REGLAS_PEDIDO.diasAlerta}">Más de ${REGLAS_PEDIDO.diasAlerta} días</option><option value="${REGLAS_PEDIDO.diasCritico}">Más de ${REGLAS_PEDIDO.diasCritico} días</option></select></label>`,
+    leyenda: `
+      <div class="tm-leyenda"><b>Fila:</b>
+        <span><i style="background:${REGLAS_PEDIDO.colorSinFactura}"></i>Por facturar, sin remisión</span>
+        <span><i style="background:${REGLAS_PEDIDO.colorConRemision}"></i>Por facturar, con remisión</span>
+        <span><i style="background:${REGLAS_PEDIDO.colorPorCerrar}"></i>Facturado, falta cerrar</span>
+        <b>Borde:</b>
+        <span><i class="tm-borde" style="background:${REGLAS_PEDIDO.colorAlerta}"></i>Pendiente de más de ${REGLAS_PEDIDO.diasAlerta} días</span>
+        <span><i class="tm-borde" style="background:${REGLAS_PEDIDO.colorCritico}"></i>Pendiente de más de ${REGLAS_PEDIDO.diasCritico} días</span></div>`,
     listas: {
       'proceso actual': { todos: 'Todas', comparar },
       vendedor: { todos: 'Todos', comparar },
