@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pedidos sin factura – conteo, montos y Excel
 // @namespace    automatizaciones-pedidos
-// @version      1.0
+// @version      1.1
 // @description  Libro de trabajo: conteo de pedidos sin factura, montos, meta y Excel; y filtros, orden y enlaces a la OT en "Cotizaciones abiertas".
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/stecnico/libro_trabajo*
@@ -76,8 +76,10 @@ try {
   // ---------- Caché (para no consultar lo mismo cada vez) ----------
   let cache = {};
   try { cache = JSON.parse(localStorage.getItem(LS_CACHE) || '{}'); } catch (e) { cache = {}; }
-  const guardarCache = () => localStorage.setItem(LS_CACHE, JSON.stringify(cache));
+  const guardarCache = () => { try { localStorage.setItem(LS_CACHE, JSON.stringify(cache)); } catch (e) { console.warn('[Pedidos] No pude guardar la caché', e); } };
   const vigente = (c) => c && (Date.now() - c.t) < CONFIG.cacheHoras * 3600e3;
+  // Una consulta con error o sin datos no cuenta como hecha: se reintenta en la siguiente consulta
+  const incompleta = (c) => !c || c.error || !c.fechaFact || c.fechaFact === 'Error' || c.fechaFact === 'Sin dato';
 
   // ---------- Lectura de la tabla principal ----------
   // Texto de un encabezado sin botones/filtros/íconos que otros scripts le agreguen
@@ -149,7 +151,12 @@ try {
   async function traerHTML(url) {
     const r = await fetch(url, { credentials: 'include' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    return new DOMParser().parseFromString(await r.text(), 'text/html');
+    const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+    // Con la sesión vencida la intranet puede responder la página de ingreso como si todo estuviera bien
+    if (doc.querySelector('input[type="password"]') || (r.redirected && /login|signin/i.test(new URL(r.url).pathname))) {
+      throw Object.assign(new Error('la sesión de la intranet venció'), { sesion: true });
+    }
+    return doc;
   }
 
   // Página del pedido: tabla "Evolución Procesos", fila "Facturación", columna "Fin"
@@ -251,27 +258,39 @@ try {
     return m.length ? parseMonto(m[m.length - 1][1]) : null;
   }
 
-  async function consultar(filas, alAvanzar) {
+  // forzar = true vuelve a consultar todo, aunque esté en caché. Devuelve { errores, sesion }.
+  async function consultar(filas, alAvanzar, forzar = false) {
     const necesitaNV = (f) => f.nv && (CONFIG.consultarMontoDe === 'todos' || f.sinFactura);
-    const tareas = filas.filter((f) => !vigente(cache[f.id]) || (necesitaNV(f) && !cache[f.id].items));
-    let hechas = 0;
+    const faltaNV = (f) => { const c = cache[f.id]; return necesitaNV(f) && (!c.items || c.monto == null); };
+    const tareas = filas.filter((f) => forzar || !vigente(cache[f.id]) || incompleta(cache[f.id]) || faltaNV(f));
+    let hechas = 0, errores = 0, sesion = false;
     const trabajar = async () => {
       while (tareas.length) {
         const f = tareas.shift();
-        const c = { t: Date.now() };
-        try { Object.assign(c, leerFechaFacturacion(await traerHTML(CONFIG.urlPedido(f.id)))); }
-        catch (e) { c.fechaFact = 'Error'; c.mesFact = 'Error'; }
-        const quiereMonto = CONFIG.consultarMontoDe === 'todos' || f.sinFactura;
-        if (quiereMonto && f.nv) {
-          try { const d = await traerHTML(CONFIG.urlNV(f.nv)); c.items = leerItemsNV(d); c.monto = leerMontoNV(d); if (c.monto == null && c.items.length) c.monto = c.items.reduce((a, it) => a + it.valor, 0); } catch (e) { c.monto = null; }
-        }
+        // Si algo falla se conserva el último dato bueno, pero marcado con error para reintentarlo
+        const c = Object.assign({}, cache[f.id], { t: Date.now(), error: false });
+        try {
+          try { Object.assign(c, leerFechaFacturacion(await traerHTML(CONFIG.urlPedido(f.id)))); }
+          catch (e) { if (e.sesion) throw e; c.error = true; if (!c.fechaFact) { c.fechaFact = 'Error'; c.mesFact = 'Error'; } }
+          if (necesitaNV(f)) {
+            try {
+              const d = await traerHTML(CONFIG.urlNV(f.nv));
+              const items = leerItemsNV(d);
+              let monto = leerMontoNV(d);
+              if (monto == null && items.length) monto = items.reduce((a, it) => a + it.valor, 0);
+              c.items = items; c.monto = monto;
+            } catch (e) { if (e.sesion) throw e; c.error = true; }
+          }
+        } catch (e) { sesion = true; tareas.length = 0; return; } // sesión vencida: se detiene sin guardar nada de este pedido
         cache[f.id] = c;
+        if (incompleta(c) || faltaNV(f)) errores++;
         hechas++; alAvanzar(hechas, hechas + tareas.length);
         if (hechas % 10 === 0) guardarCache();
       }
     };
     await Promise.all(Array.from({ length: CONFIG.consultasEnParalelo }, trabajar));
     guardarCache();
+    return { errores, sesion };
   }
 
   // ---------- Agrupaciones ----------
@@ -289,7 +308,7 @@ try {
   // ---------- Meta del mes desde el reporte ----------
   const LS_VENTA_PREV = 'tm_venta_mes_prev';
   let metaMes = null; // { mes, meta, venta, hora } o { error }
-  let carritoPct = null, celebrar = null, pisosMostrados = null;
+  let carritoPct = null, celebrar = null, subida = null, pisosMostrados = null;
 
   async function actualizarMetaMes() {
     try {
@@ -304,7 +323,7 @@ try {
       }
       if (iMes < 0 || meta == null) throw new Error('no encontré la tabla Meta/Venta');
       venta = venta || 0;
-      const clave = new Date().toISOString().slice(0, 7);
+      const hoy = new Date(), clave = `${hoy.getFullYear()}-${String(hoy.getMonth() + 1).padStart(2, '0')}`; // hora local, no UTC
       let prev = null;
       try { prev = JSON.parse(localStorage.getItem(LS_VENTA_PREV)); } catch (e) {}
       if (prev && prev.mes === clave && venta > prev.venta) celebrar = { subio: venta - prev.venta, cumplida: prev.venta < meta && venta >= meta };
@@ -431,10 +450,17 @@ try {
       carritoPct = destino;
     }
     if (celebrar) {
-      const slot = panel.querySelector('#tm-sube-slot');
-      if (slot) { const t = document.createElement('div'); t.className = 'tm-sube'; t.textContent = `+${pesos(celebrar.subio)} 🎉`; slot.appendChild(t); }
+      subida = { texto: `+${pesos(celebrar.subio)} 🎉`, inicio: Date.now() };
       lluviaConfeti(celebrar.cumplida ? 80 : 25);
       celebrar = null;
+    }
+    // Si el panel se redibuja a mitad de la animación, el aviso continúa donde iba
+    const pasado = subida ? Date.now() - subida.inicio : Infinity;
+    const slot = panel.querySelector('#tm-sube-slot');
+    if (slot && pasado < 3000) {
+      const t = document.createElement('div');
+      t.className = 'tm-sube'; t.textContent = subida.texto; t.style.animationDelay = `-${pasado}ms`;
+      slot.appendChild(t);
     }
   }
 
@@ -443,7 +469,7 @@ try {
   panel.id = 'tm-panel-pedidos';
   panel.style.cssText = 'position:fixed;z-index:99999;width:320px;background:#fff;border:1px solid #ccc;' +
     'border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.2);font:13px Arial,sans-serif;color:#222';
-  let colapsado = false, estadoConsulta = '';
+  let colapsado = false, estadoConsulta = '', consultando = false;
 
   // Posición: por defecto abajo a la IZQUIERDA. Se puede arrastrar desde la barra azul y se recuerda.
   const LS_POS = 'tm_pos_panel_pedidos';
@@ -495,6 +521,7 @@ try {
     const montoPend = sin.reduce((s, f) => s + (f.monto || 0) * f.peso, 0);
     const montoConRmv = sinConRmv.reduce((s, f) => s + (f.monto || 0) * f.peso, 0);
     const hayMontos = sin.some((f) => f.monto != null);
+    const conMonto = sin.filter((f) => f.monto != null).length, sinNV = sin.filter((f) => !f.nv).length;
     const sinConServ = sin.filter((f) => f.servicios.length);
     const montoServ = sin.reduce((a, f) => a + f.montoServicios * f.peso, 0);
     const hayItems = sin.some((f) => f.items.length);
@@ -513,16 +540,18 @@ try {
         <div>Monto por facturar: <b>${hayMontos ? pesos(montoPend) : '—'}</b></div>
         <div>…de eso con remisión: <b>${hayMontos ? pesos(montoConRmv) : '—'}</b></div>
         <div>Servicios por facturar: <b>${hayItems ? `${sinConServ.length} pedidos · ${pesos(montoServ)}` : '—'}</b></div>
+        ${sin.length ? `<div style="color:${conMonto < sin.length ? '#a15c00' : '#28a745'}">${conMonto < sin.length ? '⚠ Montos incompletos: ' : 'Montos completos: '}${conMonto} de ${sin.length} pedidos${sinNV ? ` (${sinNV} sin NV)` : ''}</div>` : ''}
         <div style="margin-top:8px;padding-top:6px;border-top:1px solid #eee"><b style="background:${CONFIG.colorPorCerrar};padding:0 4px">Facturados por cerrar: ${porCerrar.length}</b>
           ${etapasCierre.slice(0, 5).map((g) => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${esc(g.nombre)}</span><b>${g.cantidad}</b></div>`).join('')}</div>
         <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-          <button id="tm-consultar">Consultar pedidos y NV</button>
+          <button id="tm-consultar" ${consultando ? 'disabled' : ''} title="Consulta lo que falta, lo vencido y lo que dio error">Consultar pedidos y NV</button>
+          <button id="tm-forzar" ${consultando ? 'disabled' : ''} title="Vuelve a consultar todos los pedidos, aunque ya estén guardados">Actualizar todo</button>
           <button id="tm-detalle">Ver detalle</button>
           <button id="tm-cierre">Por cerrar</button>
           <button id="tm-excel">Excel</button>
           ${filas.length ? '' : '<button id="tm-diag" title="Copia el HTML de la tabla para enviarlo">Copiar diagnóstico</button>'}
         </div>
-        <small style="color:#666">${estadoConsulta}</small>
+        <small id="tm-estado" style="color:#666">${esc(estadoConsulta)}</small>
       </div>`;
 
     panel.querySelector('#tm-hdr').onclick = () => { if (arrastrado) { arrastrado = false; return; } colapsado = !colapsado; render(); };
@@ -537,13 +566,24 @@ try {
         '\n\n--- siguiente elemento ---\n' + (t.parentElement.nextElementSibling ? t.parentElement.nextElementSibling.outerHTML.slice(0, 3000) : '(nada)');
       navigator.clipboard.writeText(txt).then(() => { diag.textContent = '¡Copiado! Pégalo en el chat'; });
     };
-    panel.querySelector('#tm-excel').onclick = () => exportarExcel(leerFilas(tabla));
-    panel.querySelector('#tm-consultar').onclick = async (e) => {
-      e.target.disabled = true;
-      await consultar(filas, (h, t) => { estadoConsulta = `Consultando… ${h}/${t}`; const s = panel.querySelector('small'); if (s) s.textContent = estadoConsulta; });
-      estadoConsulta = 'Consulta terminada ' + new Date().toLocaleTimeString('es-CO');
+    panel.querySelector('#tm-excel').onclick = () => exportarExcel(leerFilas(tabla), filtroInicial());
+    const lanzar = async (forzar) => {
+      if (consultando) return;
+      consultando = true; estadoConsulta = 'Consultando…';
       render();
+      try {
+        const { errores, sesion } = await consultar(filas, (h, t) => {
+          estadoConsulta = `Consultando… ${h}/${t}`;
+          const s = panel.querySelector('#tm-estado'); if (s) s.textContent = estadoConsulta;
+        }, forzar);
+        estadoConsulta = sesion ? 'Consulta detenida: la sesión de la intranet venció. Ingresa de nuevo y repite la consulta.'
+          : 'Consulta terminada ' + new Date().toLocaleTimeString('es-CO') + (errores ? ` · ${errores} con error o sin datos (vuelve a consultar para reintentar)` : '');
+      } catch (e) {
+        console.error('[Pedidos]', e); estadoConsulta = 'La consulta falló: ' + e.message;
+      } finally { consultando = false; render(); }
     };
+    panel.querySelector('#tm-consultar').onclick = () => lanzar(false);
+    panel.querySelector('#tm-forzar').onclick = () => lanzar(true);
   }
 
   // ---------- Ventana de detalle ----------
@@ -565,6 +605,8 @@ try {
       return true;
     });
   }
+
+  const redondo = (n) => Math.round(n * 100) / 100;
 
   function hojas(filasTodas, fl) {
     const filas = filtrar(filasTodas, fl);
@@ -598,20 +640,20 @@ try {
         const m = new Map();
         for (const f of filas) for (const it of f.itemsF) {
           const g = m.get(it.codigo) || { codigo: it.codigo, desc: it.descripcion, tipo: it.servicio ? (it.tipo || tipoDe(it.codigo)) : 'No es servicio', cant: 0, valor: 0, ped: new Set() };
-          g.cant += it.cantidad; g.valor += it.valor; g.ped.add(f.id); m.set(it.codigo, g);
+          g.cant += it.cantidad * f.peso; g.valor += it.valor * f.peso; g.ped.add(f.id); m.set(it.codigo, g);
         }
         return [['Código', 'Descripción', 'Tipo', 'Cantidad', 'Monto', 'N° pedidos', 'Pedidos'],
           ...[...m.values()].sort((a, b) => a.tipo.localeCompare(b.tipo) || b.cant - a.cant)
-            .map((g) => [g.codigo, g.desc, g.tipo, g.cant, Math.round(g.valor), g.ped.size, [...g.ped].join(', ')])];
+            .map((g) => [g.codigo, g.desc, g.tipo, redondo(g.cant), Math.round(g.valor), g.ped.size, [...g.ped].join(', ')])];
       })(),
       'Por tipo de servicio': (() => {
         const m = new Map();
         for (const f of filas) for (const it of f.itemsF.filter((x) => x.servicio)) {
           const t = it.tipo || tipoDe(it.codigo);
           const g = m.get(t) || { t, cant: 0, valor: 0, ped: new Set() };
-          g.cant += it.cantidad; g.valor += it.valor; g.ped.add(f.id); m.set(t, g);
+          g.cant += it.cantidad * f.peso; g.valor += it.valor * f.peso; g.ped.add(f.id); m.set(t, g);
         }
-        return [['Tipo', 'Pedidos', 'Cantidad de ítems', 'Monto'], ...[...m.values()].map((g) => [g.t, g.ped.size, g.cant, Math.round(g.valor)])];
+        return [['Tipo', 'Pedidos', 'Cantidad de ítems', 'Monto'], ...[...m.values()].map((g) => [g.t, g.ped.size, redondo(g.cant), Math.round(g.valor)])];
       })(),
       'Por mes': [['Mes/año (creación)', 'Pedidos', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto],
         ...porClave((f) => fechaMes(f.creado)).sort((a, b) => a.k.localeCompare(b.k)).map((g) => [nombreMes(g.k) || g.k, g.n, g.rmv, g.serv, Math.round(g.monto), Math.round(g.montoF)])],
@@ -647,12 +689,19 @@ try {
     };
   }
 
-  let filtroActual = { tipo: 'todos', mes: '', base: 'creado', estado: 'pend' };
+  const filtroInicial = () => ({ tipo: 'todos', mes: '', base: 'creado', estado: 'pend', buscar: '' });
+  const filtroActual = filtroInicial(); // lo recuerda "Ver detalle" mientras la página esté abierta
+
+  // Cuántos pedidos del filtro tienen leídas las líneas de su NV (sin contar el filtro de tipo, que los ocultaría)
+  function cobertura(filas, fl) {
+    const base = filtrar(filas, Object.assign({}, fl, { tipo: 'todos' }));
+    return { con: base.filter((f) => f.items.length).length, total: base.length };
+  }
 
   function abrirDetalle(filas, opc = {}) {
     document.getElementById('tm-modal')?.remove();
-    const fl = filtroActual;
-    if (opc.estado) fl.estado = opc.estado;
+    // "Por cerrar" abre con su propio filtro, para no cambiar el de "Ver detalle"
+    const fl = opc.estado ? Object.assign(filtroInicial(), { estado: opc.estado }) : filtroActual;
     let pestana = opc.pestana ? Math.max(0, Object.keys(hojas(filas, fl)).indexOf(opc.pestana)) : 0, orden = { col: -1, asc: true };
     const meses = (base) => [...new Set(filas.map((f) => base === 'fact' ? mesFactKey(f) : fechaMes(f.creado)).filter(Boolean))].sort().reverse();
     const sel = 'padding:3px;margin-right:8px';
@@ -684,7 +733,8 @@ try {
       $('#tm-m-tabs').innerHTML = nombres.map((p, i) => `<button data-p="${i}" style="${i === pestana ? 'font-weight:bold' : ''}">${p}</button>`).join('');
       $('#tm-m-tabs').querySelectorAll('[data-p]').forEach((b) => { b.onclick = () => { pestana = +b.dataset.p; orden = { col: -1, asc: true }; pintar(); }; });
       const filtradas = filtrar(filas, fl);
-      $('#tm-f-res').textContent = `${filtradas.length} pedidos · ${pesos(filtradas.reduce((a, f) => a + f.montoF, 0))}`;
+      const cob = cobertura(filas, fl);
+      $('#tm-f-res').textContent = `${filtradas.length} pedidos · ${pesos(filtradas.reduce((a, f) => a + f.montoF, 0))}` + (cob.con < cob.total ? ` · ⚠ montos de ${cob.con} de ${cob.total}` : '');
       const rows = h[nombres[pestana]], cab = rows[0];
       let cuerpo = rows.slice(1);
       if (orden.col >= 0) cuerpo = [...cuerpo].sort((a, b) => {
@@ -720,22 +770,31 @@ try {
   }
 
   // ---------- Exportar a Excel ----------
-  function exportarExcel(filas, fl = filtroActual) {
+  function exportarExcel(filas, fl) {
     if (typeof XLSX === 'undefined') { alert('No se cargó la librería de Excel. Revisa la línea @require del script.'); return; }
     const libro = XLSX.utils.book_new();
-    for (const [nombre, rows] of Object.entries(hojas(filas, fl))) {
+    const cob = cobertura(filas, fl);
+    const resumen = [['Filtros del archivo', 'Valor'],
+      ['Estado', { pend: 'Por facturar', fact: 'Facturados', todos: 'Todos' }[fl.estado]],
+      ['Tipo', fl.tipo === 'todos' ? 'Todos los ítems' : fl.tipo],
+      ['Mes', fl.mes ? `${nombreMes(fl.mes)} (${fl.base === 'fact' ? 'facturación' : 'creación'})` : 'Todos'],
+      ['Búsqueda', fl.buscar || '(ninguna)'],
+      ['Pedidos con montos leídos', `${cob.con} de ${cob.total}`],
+      ['Aviso', cob.con < cob.total ? 'Montos incompletos: los pedidos sin leer suman $0' : 'Montos completos']];
+    for (const [nombre, rows] of Object.entries(Object.assign({ 'Filtros y avisos': resumen }, hojas(filas, fl)))) {
       const hoja = XLSX.utils.aoa_to_sheet(rows);
       hoja['!cols'] = rows[0].map((c) => ({ wch: Math.max(12, c.length + 2) }));
       XLSX.utils.book_append_sheet(libro, hoja, nombre);
     }
     const d = new Date();
-    XLSX.writeFile(libro, `pedidos_por_facturar_${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.xlsx`);
+    XLSX.writeFile(libro, `pedidos_${{ pend: 'por_facturar', fact: 'facturados', todos: 'todos' }[fl.estado]}_${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.xlsx`);
   }
 
   // Re-lee la tabla cuando la página cambia (filtros, paginación, AJAX)
   let t;
+  const esConfeti = (m) => [...m.addedNodes, ...m.removedNodes].every((n) => n.classList?.contains('tm-confeti'));
   new MutationObserver((muts) => {
-    if (muts.every((m) => panel.contains(m.target) || m.target.closest?.('#tm-cot') || document.getElementById('tm-modal')?.contains(m.target))) return;
+    if (muts.every((m) => esConfeti(m) || panel.contains(m.target) || m.target.closest?.('#tm-cot') || document.getElementById('tm-modal')?.contains(m.target))) return;
     clearTimeout(t); t = setTimeout(render, 500);
   }).observe(document.body, { childList: true, subtree: true });
   render();
