@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pedidos sin factura – conteo, montos y Excel
 // @namespace    automatizaciones-pedidos
-// @version      1.3
-// @description  Libro de trabajo: conteo de pedidos sin factura, montos, meta y Excel; y filtros, orden y enlaces a la OT en "Cotizaciones abiertas".
+// @version      1.4
+// @description  Libro de trabajo: conteo de pedidos sin factura, montos, meta y Excel; y filtros y orden en "Pedidos con OTST" y "Cotizaciones abiertas", con enlaces a la OT.
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/stecnico/libro_trabajo*
 // @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
@@ -13,6 +13,24 @@
 // ==/UserScript==
 
 // Son dos partes independientes: si una falla, la otra sigue funcionando.
+
+// ==================================================================
+// REGLAS QUE USAN LAS DOS PARTES
+// ==================================================================
+const REGLAS_PEDIDO = {
+  // Sin factura = no tiene número de factura en la columna FV (aunque la columna Facturado traiga fecha)
+  sinFactura: (f) => esVacio(f.fv) || esVacio(f.facturado),
+  // Con remisión = columna RMV con número
+  conRemision: (f) => !esVacio(f.rmv),
+  // Listo para facturar = pendiente cuya etapa actual ya es de facturación
+  listoParaFacturar: (f) => /^facturaci[oó]n/i.test(f.proceso),
+  // Alertas por días desde la creación del pedido
+  diasAlerta: 30, diasCritico: 90,
+};
+const esVacio = (v) => { const t = (v || '').trim(); return t === '' || t === '-' || t === '--'; };
+// Fechas de la tabla: dd.mm.aaaa, dd/mm/aaaa o dd-mm-aaaa
+const partesFecha = (t) => (t || '').match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
+const diasDesde = (t) => { const m = partesFecha(t); return m ? Math.floor((Date.now() - new Date(+m[3], +m[2] - 1, +m[1])) / 864e5) : null; };
 
 // ==================================================================
 // PARTE 1: PEDIDOS SIN FACTURA
@@ -26,14 +44,8 @@ try {
     columnas: { id: 'ID', creado: 'Creado', facturado: 'Facturado', cot: 'COT', otst: 'OTST', oc: 'OC',
       nv: 'NV', fv: 'FV', rmv: 'RMV', cliente: 'Cliente', vendedor: 'Vendedor', proceso: 'Proceso Actual', tiempo: 'Tiempo Restante' },
     urlNV: (nv) => `/basefunctions/documentos/view?tipo=NV&NUMERO=${nv}`,
-    // Sin factura = no tiene número de factura en la columna FV (aunque la columna Facturado traiga fecha)
-    sinFactura: (f) => esVacio(f.fv) || esVacio(f.facturado),
-    // Con remisión = columna RMV con número
-    conRemision: (f) => !esVacio(f.rmv),
-    // Listo para facturar = pendiente cuya etapa actual ya es de facturación
-    listoParaFacturar: (f) => /^facturaci[oó]n/i.test(f.proceso),
-    // Alertas por días desde la creación del pedido (solo pendientes)
-    diasAlerta: 30, diasCritico: 90,
+    urlPedido: (id) => `/sgp/item/${id}`,
+    ...REGLAS_PEDIDO, // sinFactura, conRemision, listoParaFacturar, diasAlerta y diasCritico: se cambian arriba
     colorAlerta: '#f0ad4e', colorCritico: '#d9534f',
     // ¿A qué pedidos se les consulta el monto en la NV? 'sin_factura' o 'todos'
     consultarMontoDe: 'sin_factura',
@@ -62,7 +74,6 @@ try {
   const LS_CACHE = 'tm_cache_pedidos_v12';
   const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
 
-  const esVacio = (v) => { const t = (v || '').trim(); return t === '' || t === '-' || t === '--'; };
   const norm = (t) => (t || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const pesos = (n) => n == null ? '' : '$ ' + Math.round(n).toLocaleString('es-CO');
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -83,10 +94,6 @@ try {
   try { cache = JSON.parse(localStorage.getItem(LS_CACHE) || '{}'); } catch (e) { cache = {}; }
   const guardarCache = () => { try { localStorage.setItem(LS_CACHE, JSON.stringify(cache)); } catch (e) { console.warn('[Pedidos] No pude guardar la caché', e); } };
   const vigente = (c) => c && (Date.now() - c.t) < CONFIG.cacheHoras * 3600e3;
-  // Fechas de la tabla: dd.mm.aaaa, dd/mm/aaaa o dd-mm-aaaa
-  const partesFecha = (t) => (t || '').match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
-  const diasDesde = (t) => { const m = partesFecha(t); return m ? Math.floor((Date.now() - new Date(+m[3], +m[2] - 1, +m[1])) / 864e5) : null; };
-
   function limpiarCache(filas) {
     const enTabla = new Set(filas.map((f) => f.id)), limite = Date.now() - CONFIG.borrarCacheDias * 864e5;
     for (const id of Object.keys(cache)) if (!cache[id]?.items || (!enTabla.has(id) && !(cache[id].t > limite))) delete cache[id];
@@ -320,7 +327,9 @@ try {
 
   // ---------- Meta del mes desde el reporte ----------
   const LS_VENTA_PREV = 'tm_venta_mes_prev';
-  let metaMes = null; // { mes, meta, venta, hora } o { error }
+  let metaMes = null; // { mes, meta, venta, hora, meses } o { error }
+  const LS_VISTA = 'tm_vista_meta';
+  let vistaAno = localStorage.getItem(LS_VISTA) === 'ano';
   let carritoPct = null, celebrar = null, subida = null, pisosMostrados = null;
 
   let ultimaMeta = 0;
@@ -329,11 +338,15 @@ try {
     try {
       const doc = await traerHTML(CONFIG.urlReporteMeta);
       const mesActual = MESES[new Date().getMonth()].toLowerCase();
-      let iMes = -1, meta = null, venta = null;
+      let iMes = -1, meta = null, venta = null, meses = [];
       for (const tr of doc.querySelectorAll('tr')) {
         const celdas = [...tr.children].map((c) => norm(c.textContent));
-        if (celdas[0] === 'mes') iMes = celdas.indexOf(mesActual);
-        else if (iMes >= 0 && celdas[0] === 'meta') meta = parseMonto(tr.children[iMes]?.textContent);
+        if (celdas[0] === 'mes') {
+          iMes = celdas.indexOf(mesActual);
+          meses = MESES.map((nombre) => ({ nombre, i: celdas.indexOf(nombre.toLowerCase()), meta: 0, venta: 0 })).filter((m) => m.i > 0);
+        }
+        if (celdas[0] === 'meta' || celdas[0] === 'venta') meses.forEach((m) => { m[celdas[0]] = parseMonto(tr.children[m.i]?.textContent) || 0; });
+        if (iMes >= 0 && celdas[0] === 'meta') meta = parseMonto(tr.children[iMes]?.textContent);
         else if (iMes >= 0 && celdas[0] === 'venta') venta = parseMonto(tr.children[iMes]?.textContent);
       }
       if (iMes < 0 || meta == null) throw new Error('no encontré la tabla Meta/Venta');
@@ -343,7 +356,7 @@ try {
       try { prev = JSON.parse(localStorage.getItem(LS_VENTA_PREV)); } catch (e) {}
       if (prev && prev.mes === clave && venta > prev.venta) celebrar = { subio: venta - prev.venta, cumplida: prev.venta < meta && venta >= meta };
       localStorage.setItem(LS_VENTA_PREV, JSON.stringify({ mes: clave, venta }));
-      metaMes = { mes: MESES[new Date().getMonth()], meta, venta, hora: new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }) };
+      metaMes = { mes: MESES[new Date().getMonth()], meta, venta, meses, hora: new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }) };
     } catch (e) {
       metaMes = { error: e.message };
     }
@@ -422,6 +435,29 @@ try {
         </div>
         <div id="tm-sube-slot"></div>
       </div></div>`;
+  }
+
+  // Venta de cada mes (barra) frente a su meta (línea). Al pasar por un mes se lee su detalle debajo.
+  const textoMes = (m) => `<b>${m.nombre}</b>: ${pesos(m.venta)} de ${pesos(m.meta)}${m.meta > 0 ? ` · <b>${Math.round(m.venta / m.meta * 100)}%</b>` : ''}`;
+  function graficaMeta() {
+    const { meses, mes, hora } = metaMes, alto = 80;
+    const tope = Math.max(1, ...meses.map((m) => Math.max(m.meta, m.venta)));
+    const pasados = meses.filter((m) => MESES.indexOf(m.nombre) <= MESES.indexOf(mes)), cumplidos = pasados.filter((m) => m.meta > 0 && m.venta >= m.meta);
+    const columnas = meses.map((m, i) => {
+      const actual = m.nombre === mes, cumplida = m.meta > 0 && m.venta >= m.meta;
+      return `<div data-mes="${i}" tabindex="0" role="img" aria-label="${m.nombre}: venta ${pesos(m.venta)}, meta ${pesos(m.meta)}" style="flex:1;text-align:center;cursor:default">
+        <div style="height:14px;line-height:14px;font-size:11px;color:#1e7e34">${cumplida ? '✓' : ''}</div>
+        <div style="position:relative;height:${alto}px;border-bottom:1px solid #ccc">
+          <div style="position:absolute;bottom:0;left:50%;width:12px;margin-left:-6px;height:${Math.round(m.venta / tope * alto)}px;background:#1f6fb2;border-radius:3px 3px 0 0"></div>
+          ${m.meta > 0 ? `<div style="position:absolute;left:1px;right:1px;bottom:${Math.round(m.meta / tope * alto) - 1}px;height:2px;background:#222;box-shadow:0 0 0 1px #fff"></div>` : ''}
+        </div>
+        <div style="font-size:11px;color:${actual ? '#222' : '#666'};${actual ? 'font-weight:bold' : ''}">${m.nombre[0]}</div></div>`;
+    }).join('');
+    return `<div style="margin:8px 0 4px;position:relative"><div style="display:flex;justify-content:space-between"><b>Mantenimientos ${new Date().getFullYear()}</b><span>Meta cumplida: <b>${cumplidos.length} de ${pasados.length}</b></span></div>
+      <div id="tm-meses" style="display:flex;gap:2px;margin-top:4px">${columnas}</div>
+      <div id="tm-mes-info" style="margin-top:4px;min-height:17px">${textoMes(meses.find((m) => m.nombre === mes))}</div>
+      <div style="font-size:11px;color:#666"><span style="display:inline-block;width:9px;height:9px;background:#1f6fb2;border-radius:2px"></span> Venta &nbsp; <span style="display:inline-block;width:12px;height:2px;background:#222;vertical-align:middle"></span> Meta &nbsp; <span style="color:#1e7e34">✓</span> Cumplida · actualizado ${hora}</div>
+      <div id="tm-sube-slot"></div></div>`;
   }
 
   function pistaMeta() {
@@ -566,6 +602,7 @@ try {
     });
     filas.forEach((f) => { f.tr.style.background = !f.sinFactura ? CONFIG.colorPorCerrar : f.conRemision ? CONFIG.colorConRemision : CONFIG.colorSinFactura; });
 
+    const hayAno = !!(metaMes && metaMes.meses?.some((m) => m.nombre === metaMes.mes)), verAno = vistaAno && hayAno;
     const scroll = panel.querySelector('#tm-cuerpo')?.scrollTop || 0;
     panel.innerHTML = `
       <div id="tm-hdr" style="padding:8px 10px;background:#1f6fb2;color:#fff;border-radius:8px 8px 0 0;cursor:move;user-select:none;display:flex;justify-content:space-between" title="Arrastra para mover · clic para contraer · doble clic para volver a la posición inicial">
@@ -574,7 +611,8 @@ try {
         ${barra(facturados, filas.length, '#1f6fb2', 'Facturados')}
         ${barra(sinConRmv.length, sin.length, '#28a745', 'Pendientes que ya tienen remisión (RMV)')}
         ${sin.length && !sinConRmv.length ? '<small style="color:#888">Ninguno de los pendientes tiene número en la columna RMV.</small>' : ''}
-        ${pistaMeta()}
+        ${verAno ? graficaMeta() : pistaMeta()}
+        ${hayAno ? `<button id="tm-vista" style="font-size:11px;margin-bottom:4px">${verAno ? 'Ver solo este mes' : 'Ver los 12 meses'}</button>` : ''}
         ${proyeccion}
         <div style="margin-top:6px"><b>Listos para facturar: ${listos.length} de ${sin.length}</b>${hayMontos ? ` · <b>${pesos(montoListos)}</b>` : ''}</div>
         <div>Monto por facturar: <b>${hayMontos ? pesos(montoPend) : '—'}</b></div>
@@ -601,6 +639,16 @@ try {
     if (!moviendo) aplicarPosicion();
     animarCarrito();
     panel.querySelector('#tm-cierre').onclick = () => abrirDetalle(leerFilas(tabla), { estado: 'fact', pestana: 'Facturados por cerrar' });
+    const vista = panel.querySelector('#tm-vista');
+    if (vista) vista.onclick = () => { vistaAno = !vistaAno; localStorage.setItem(LS_VISTA, vistaAno ? 'ano' : 'mes'); render(); };
+    const grafica = panel.querySelector('#tm-meses');
+    if (grafica) {
+      const info = panel.querySelector('#tm-mes-info'), actual = info.innerHTML;
+      const mostrar = (e) => { const c = e.target.closest('[data-mes]'); if (c) info.innerHTML = textoMes(metaMes.meses[+c.dataset.mes]); };
+      grafica.onmouseover = mostrar;
+      grafica.addEventListener('focusin', mostrar);
+      grafica.onmouseleave = () => { info.innerHTML = actual; };
+    }
     panel.querySelector('#tm-listos').onclick = () => abrirDetalle(leerFilas(tabla), { estado: 'listo', pestana: 'Detalle' });
     const antiguos = panel.querySelector('#tm-antiguos');
     if (antiguos) antiguos.onclick = () => abrirDetalle(leerFilas(tabla), { estado: 'pend', pestana: 'Por antigüedad' });
@@ -650,6 +698,7 @@ try {
       if (fl.estado === 'pend' && !f.sinFactura) return false;
       if (fl.estado === 'listo' && !f.listo) return false;
       if (fl.estado === 'fact' && f.sinFactura) return false;
+      if (fl.vendedor && f.vendedor !== fl.vendedor) return false;
       if (fl.buscar) { const q = fl.buscar.toLowerCase(); if (![f.id, f.nv, f.fv, f.rmv, f.cliente, f.vendedor].some((v) => (v || '').toLowerCase().includes(q))) return false; }
       return true;
     });
@@ -678,8 +727,10 @@ try {
           [...g.nvs.keys()].join(', '), [...g.nvs].filter(([, v]) => v > 1).map(([nv, v]) => `${nv} (x${v})`).join(', ')])],
       'NV repetidas': () => {
         const m = new Map();
-        for (const f of filtrar(filasTodas, Object.assign({}, fl, { estado: 'todos' }))) {
-          if (!f.nv || f.vecesNV < 2) continue;
+        // Con un vendedor elegido se listan sus NV, pero con todos los pedidos que las comparten
+        const conEstado = Object.assign({}, fl, { estado: 'todos' }), nvs = new Set(filtrar(filasTodas, conEstado).map((f) => f.nv));
+        for (const f of filtrar(filasTodas, Object.assign(conEstado, { vendedor: '' }))) {
+          if (!f.nv || f.vecesNV < 2 || !nvs.has(f.nv)) continue;
           const g = m.get(f.nv) || { nv: f.nv, ped: [], cliente: f.cliente, vendedor: f.vendedor, monto: f.monto, pend: 0 };
           g.ped.push(f.id); if (f.sinFactura) g.pend++; m.set(f.nv, g);
         }
@@ -742,7 +793,7 @@ try {
     };
   }
 
-  const filtroInicial = () => ({ tipo: 'todos', mes: '', base: 'creado', estado: 'pend', buscar: '' });
+  const filtroInicial = () => ({ tipo: 'todos', mes: '', base: 'creado', estado: 'pend', vendedor: '', buscar: '' });
   const filtroActual = filtroInicial(); // lo recuerda "Ver detalle" mientras la página esté abierta
 
   // Cuántos pedidos del filtro tienen leídas las líneas de su NV (sin contar el filtro de tipo, que los ocultaría)
@@ -751,12 +802,34 @@ try {
     return { con: base.filter((f) => f.items.length).length, total: base.length };
   }
 
+  // Números de pedido y de NV como enlaces. Las columnas de cantidades traen números, no texto, y quedan igual.
+  function enlazar(columna, v) {
+    const url = /^pedidos?(\(s\))?( \(códigos\))?$/i.test(columna) ? CONFIG.urlPedido : /^(nv|números de nv)$/i.test(columna) ? CONFIG.urlNV : null;
+    if (!url || typeof v !== 'string') return esc(v);
+    return v.split(', ').map((n) => /^\d+$/.test(n) ? `<a href="${url(n)}" target="_blank" rel="noopener">${n}</a>` : esc(n)).join(', ');
+  }
+
+  // Texto para pegar en un mensaje: pedidos agrupados por vendedor, los más antiguos primero
+  function textoLista(lista, fl) {
+    const titulo = { pend: 'Pedidos por facturar', listo: 'Pedidos listos para facturar', fact: 'Pedidos facturados por cerrar', todos: 'Pedidos' }[fl.estado];
+    const montoDe = (f) => fl.tipo === 'todos' ? (f.monto == null ? null : f.monto * f.peso) : f.montoF;
+    const grupos = new Map();
+    for (const f of lista) { const k = f.vendedor || '(sin vendedor)'; grupos.set(k, [...(grupos.get(k) || []), f]); }
+    return [...grupos].sort((a, b) => a[0].localeCompare(b[0], 'es', { numeric: true })).map(([vendedor, fs]) => {
+      const leidos = fs.filter((f) => montoDe(f) != null), total = leidos.reduce((a, f) => a + montoDe(f), 0);
+      const lineas = [...fs].sort((a, b) => (b.dias ?? -1) - (a.dias ?? -1)).map((f) => ['• Pedido ' + f.id, f.nv ? 'NV ' + f.nv : 'sin NV', f.cliente, f.proceso,
+        f.dias != null ? `${f.dias} ${f.dias === 1 ? 'día' : 'días'}` : '', montoDe(f) != null ? pesos(montoDe(f)) + (f.vecesNV > 1 ? ' (NV compartida)' : '') : 'monto sin leer'].filter(Boolean).join(' · '));
+      return `${titulo} – ${vendedor}: ${fs.length}${leidos.length ? ` · ${pesos(total)}${leidos.length < fs.length ? ` (montos de ${leidos.length} de ${fs.length})` : ''}` : ''}\n${lineas.join('\n')}`;
+    }).join('\n\n');
+  }
+
   function abrirDetalle(filas, opc = {}) {
     document.getElementById('tm-modal')?.remove();
     // "Por cerrar" abre con su propio filtro, para no cambiar el de "Ver detalle"
     const fl = opc.estado ? Object.assign(filtroInicial(), { estado: opc.estado }) : filtroActual;
     let pestana = opc.pestana ? Math.max(0, Object.keys(hojas(filas, fl)).indexOf(opc.pestana)) : 0, orden = { col: -1, asc: true };
     const meses = (base) => [...new Set(filas.map((f) => base === 'fact' ? mesFactKey(f) : fechaMes(f.creado)).filter(Boolean))].sort().reverse();
+    const vendedores = [...new Set(filas.map((f) => f.vendedor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es', { numeric: true }));
     const sel = 'padding:3px;margin-right:8px';
     const modal = document.createElement('div');
     modal.id = 'tm-modal';
@@ -764,13 +837,14 @@ try {
     modal.innerHTML = `<div style="background:#fff;width:min(1250px,96vw);max-height:92vh;display:flex;flex-direction:column;border-radius:8px">
       <div style="padding:10px 14px;background:#1f6fb2;color:#fff;border-radius:8px 8px 0 0;display:flex;justify-content:space-between;align-items:center">
         <b>Detalle de pedidos</b>
-        <span><button id="tm-m-diagnv" title="Copia el HTML de una NV para revisar el monto">Diagnóstico NV</button> <button id="tm-m-excel">Exportar Excel (con filtros)</button> <button id="tm-m-cerrar">Cerrar</button></span></div>
+        <span><button id="tm-m-diagnv" title="Copia el HTML de una NV para revisar el monto">Diagnóstico NV</button> <button id="tm-m-copiar" title="Copia como texto los pedidos que cumplen los filtros, para pegarlos en un mensaje. Elige un vendedor para copiar solo los suyos.">Copiar lista</button> <button id="tm-m-excel">Exportar Excel (con filtros)</button> <button id="tm-m-cerrar">Cerrar</button></span></div>
       <div style="padding:8px 14px;border-bottom:1px solid #eee">
         Estado: <select id="tm-f-estado" style="${sel}"><option value="pend">Por facturar</option><option value="listo">Listos para facturar</option><option value="fact">Facturados</option><option value="todos">Todos</option></select>
         Tipo: <select id="tm-f-tipo" style="${sel}"><option value="todos">Todos los ítems</option><option value="servicios">Solo servicios</option>
           ${CONFIG.tiposServicio.map((t) => `<option value="${t.nombre}">${t.nombre} (${t.prefijos.join('/')})</option>`).join('')}</select>
         Mes/año de: <select id="tm-f-base" style="${sel}"><option value="creado">Creación</option><option value="fact">Facturación</option></select>
         <select id="tm-f-mes" style="${sel}"></select>
+        Vendedor: <select id="tm-f-vendedor" style="${sel}"><option value="">Todos</option>${vendedores.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('')}</select>
         <input id="tm-f-buscar" placeholder="Buscar pedido, NV, cliente…" style="padding:3px;width:180px;margin-right:8px">
         <span id="tm-f-res" style="color:#555"></span>
       </div>
@@ -780,6 +854,7 @@ try {
     const $ = (q) => modal.querySelector(q);
     const llenarMeses = () => { $('#tm-f-mes').innerHTML = '<option value="">Todos los meses</option>' + meses(fl.base).map((k) => `<option value="${k}">${nombreMes(k)}</option>`).join(''); $('#tm-f-mes').value = fl.mes; if ($('#tm-f-mes').value !== fl.mes) fl.mes = ''; };
     $('#tm-f-estado').value = fl.estado; $('#tm-f-tipo').value = fl.tipo; $('#tm-f-base').value = fl.base; llenarMeses();
+    $('#tm-f-vendedor').value = fl.vendedor; if ($('#tm-f-vendedor').value !== fl.vendedor) fl.vendedor = $('#tm-f-vendedor').value = '';
 
     const pintar = () => {
       const h = hojas(filas, fl), nombres = Object.keys(h);
@@ -801,13 +876,14 @@ try {
       const colorDias = (v, i) => i !== iDias ? '' : v > CONFIG.diasCritico ? `;font-weight:bold;color:${CONFIG.colorCritico}` : v > CONFIG.diasAlerta ? ';font-weight:bold;color:#a15c00' : '';
       $('#tm-m-cuerpo').innerHTML = `<table style="border-collapse:collapse;width:100%">
         <thead><tr>${cab.map((c, i) => `<th data-c="${i}" style="text-align:left;border-bottom:2px solid #1f6fb2;padding:4px 6px;cursor:pointer;position:sticky;top:0;background:#fff">${esc(c)} ${orden.col === i ? (orden.asc ? '▲' : '▼') : '↕'}</th>`).join('')}</tr></thead>
-        <tbody>${cuerpo.map((r) => `<tr>${r.map((v, i) => `<td style="border-bottom:1px solid #eee;padding:4px 6px${colorDias(v, i)}">${esc(montos.includes(i) && v !== '' ? pesos(v) : v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+        <tbody>${cuerpo.map((r) => `<tr>${r.map((v, i) => `<td style="border-bottom:1px solid #eee;padding:4px 6px${colorDias(v, i)}">${montos.includes(i) && v !== '' ? esc(pesos(v)) : enlazar(cab[i], v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
       $('#tm-m-cuerpo').querySelectorAll('[data-c]').forEach((th) => { th.onclick = () => { const c = +th.dataset.c; orden = { col: c, asc: orden.col === c ? !orden.asc : true }; pintar(); }; });
     };
     $('#tm-f-estado').onchange = (e) => { fl.estado = e.target.value; pintar(); };
     $('#tm-f-tipo').onchange = (e) => { fl.tipo = e.target.value; pintar(); };
     $('#tm-f-base').onchange = (e) => { fl.base = e.target.value; fl.mes = ''; llenarMeses(); pintar(); };
     $('#tm-f-mes').onchange = (e) => { fl.mes = e.target.value; pintar(); };
+    $('#tm-f-vendedor').onchange = (e) => { fl.vendedor = e.target.value; pintar(); };
     let esperaBuscar;
     $('#tm-f-buscar').value = fl.buscar || '';
     $('#tm-f-buscar').oninput = (e) => { fl.buscar = e.target.value.trim(); clearTimeout(esperaBuscar); esperaBuscar = setTimeout(pintar, 200); };
@@ -820,6 +896,14 @@ try {
       const txt = `NV ${f.nv}\nItems leídos: ${JSON.stringify(leerItemsNV(doc).slice(0, 3))}\nMonto leído: ${leerMontoNV(doc)}\n\n` + (t ? t.outerHTML.slice(0, 8000) : doc.body.innerHTML.slice(0, 8000));
       await navigator.clipboard.writeText(txt);
       e.target.textContent = '¡Copiado! Pégalo en el chat';
+    };
+    $('#tm-m-copiar').onclick = async (e) => {
+      const b = e.target, lista = filtrar(filas, fl);
+      try {
+        if (lista.length) await navigator.clipboard.writeText(textoLista(lista, fl));
+        b.textContent = lista.length ? `¡Copiados ${lista.length} pedidos!` : 'No hay pedidos para copiar';
+      } catch (err) { b.textContent = 'No se pudo copiar'; }
+      setTimeout(() => { b.textContent = 'Copiar lista'; }, 2500);
     };
     $('#tm-m-excel').onclick = () => exportarExcel(filas, fl);
     modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
@@ -835,6 +919,7 @@ try {
       ['Estado', { pend: 'Por facturar', listo: 'Listos para facturar', fact: 'Facturados', todos: 'Todos' }[fl.estado]],
       ['Tipo', fl.tipo === 'todos' ? 'Todos los ítems' : fl.tipo],
       ['Mes', fl.mes ? `${nombreMes(fl.mes)} (${fl.base === 'fact' ? 'facturación' : 'creación'})` : 'Todos'],
+      ['Vendedor', fl.vendedor || 'Todos'],
       ['Búsqueda', fl.buscar || '(ninguna)'],
       ['Pedidos con montos leídos', `${cob.con} de ${cob.total}`],
       ['Aviso', cob.con < cob.total ? 'Montos incompletos: los pedidos sin leer suman $0' : 'Montos completos']];
@@ -852,7 +937,7 @@ try {
   let t;
   const esConfeti = (m) => [...m.addedNodes, ...m.removedNodes].every((n) => n.classList?.contains('tm-confeti'));
   new MutationObserver((muts) => {
-    if (muts.every((m) => esConfeti(m) || panel.contains(m.target) || m.target.closest?.('#tm-cot') || document.getElementById('tm-modal')?.contains(m.target))) return;
+    if (muts.every((m) => esConfeti(m) || panel.contains(m.target) || m.target.closest?.('.tm-filtros, #tm-cot') || document.getElementById('tm-modal')?.contains(m.target))) return;
     clearTimeout(t); t = setTimeout(render, 500);
   }).observe(document.body, { childList: true, subtree: true });
   render();
@@ -865,7 +950,7 @@ try {
 } catch (e) { console.error('[Pedidos]', e); }
 
 // ==================================================================
-// PARTE 2: COTIZACIONES ABIERTAS
+// PARTE 2: FILTROS Y ORDEN EN COTIZACIONES ABIERTAS Y PEDIDOS CON OTST
 // ==================================================================
 try {
 (function () {
@@ -881,10 +966,14 @@ try {
   // ==============================================================
 
   const LS_URL = 'tm_cot_url_ot';
-  // Columnas de la tabla y cómo se ordena cada una
-  const COLUMNAS = {
+  // Columnas de cada tabla y cómo se ordena cada una
+  const COLUMNAS_COT = {
     'n': 'numero', 'creación': 'fecha', 'vendedor': 'texto', 'cliente': 'texto', 'contacto': 'texto',
     'probabilidad': 'nivel', 'otst': 'numero', 'total': 'numero', 'estado': 'texto', 'seguimiento': 'fecha', 'cierre': 'fecha',
+  };
+  const COLUMNAS_PED = {
+    'id': 'numero', 'creado': 'fecha', 'facturado': 'fecha', 'cot': 'numero', 'otst': 'numero', 'oc': 'texto', 'nv': 'numero', 'fv': 'numero', 'rmv': 'numero',
+    'doc envío': 'texto', 'cliente': 'texto', 'vendedor': 'texto', 'proceso actual': 'texto', 'tiempo restante': 'tiempo', 'estado': 'texto',
   };
   const NIVELES = { baja: 1, media: 2, alta: 3 };
 
@@ -903,11 +992,19 @@ try {
     const m = (t || '').match(/(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})/);
     return m ? +m[3] * 10000 + +m[2] * 100 + +m[1] : null;
   }
+  // "atrasado en 43h 46m 43s" → segundos en negativo, para que lo más atrasado quede primero
+  function tiempo(t) {
+    const unidad = { sem: 604800, d: 86400, h: 3600, m: 60, s: 1 };
+    const partes = [...(t || '').matchAll(/(\d+)\s*(sem|d|h|m|s)/gi)];
+    const total = partes.reduce((a, p) => a + p[1] * unidad[p[2].toLowerCase()], 0);
+    return partes.length ? (/atrasad/i.test(t) ? -total : total) : null;
+  }
   function valorOrden(texto, tipo) {
     if (tipo === 'numero') return numero(texto);
     if (tipo === 'fecha') return fecha(texto);
+    if (tipo === 'tiempo') return tiempo(texto);
     if (tipo === 'nivel') return NIVELES[sinTildes(texto)] || null;
-    return limpio(texto) || null;
+    return esVacio(texto) ? null : limpio(texto);
   }
 
   // ---------- Lectura de tablas ----------
@@ -978,19 +1075,14 @@ try {
   }
 
   // ---------- Barra de filtros ----------
-  const filtro = { buscar: '', vendedor: '', cliente: '', probabilidad: '', ot: '', min: '', max: '' };
-  const orden = { col: null, dir: 1 };
-  const posicionOriginal = new WeakMap();
-  let contador = 0;
-
   const estilos = document.createElement('style');
   estilos.textContent = `
-    #tm-cot { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px; margin:6px 0; background:#f3f7fb; border:1px solid #cfe0ee; border-radius:5px; font-size:12px; }
-    #tm-cot label { display:inline-flex; gap:4px; align-items:center; margin:0; font-weight:normal; }
-    #tm-cot select, #tm-cot input { font-size:12px; padding:2px 4px; margin:0; width:auto; max-width:220px; }
-    #tm-cot input.tm-valor { width:95px; }
-    #tm-cot .tm-aviso { color:#a15c00; flex-basis:100%; }
-    #tm-cot .tm-aviso:empty { display:none; }
+    .tm-filtros { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px; margin:6px 0; background:#f3f7fb; border:1px solid #cfe0ee; border-radius:5px; font-size:12px; }
+    .tm-filtros label { display:inline-flex; gap:4px; align-items:center; margin:0; font-weight:normal; }
+    .tm-filtros select, .tm-filtros input { font-size:12px; padding:2px 4px; margin:0; width:auto; max-width:220px; }
+    .tm-filtros input.tm-valor { width:95px; }
+    .tm-filtros .tm-aviso { color:#a15c00; flex-basis:100%; }
+    .tm-filtros .tm-aviso:empty { display:none; }
     .tm-ordenable { cursor:pointer; }
     .tm-ordenable:hover { text-decoration:underline; }
     .tm-ordenable::after { content:' ↕'; color:#9db4c6; font-weight:normal; }
@@ -999,153 +1091,209 @@ try {
     tr.tm-oculta { display:none !important; }`;
   document.head.appendChild(estilos);
 
-  const barra = document.createElement('div');
-  barra.id = 'tm-cot';
-  barra.innerHTML = `
-    <label>Buscar <input type="text" data-f="buscar" placeholder="cliente, contacto, N°, OT…"></label>
-    <label>Vendedor <select data-f="vendedor"></select></label>
-    <label>Cliente <select data-f="cliente"></select></label>
-    <label>Probabilidad <select data-f="probabilidad"></select></label>
-    <label>OT <select data-f="ot"><option value="">Todas</option><option value="con">Con OT</option><option value="sin">Sin OT</option></select></label>
-    <label>Total desde <input type="text" inputmode="numeric" class="tm-valor" data-f="min"></label>
-    <label>hasta <input type="text" inputmode="numeric" class="tm-valor" data-f="max"></label>
-    <button type="button">Limpiar</button>
-    <b class="tm-cuenta"></b>
-    <span class="tm-aviso"></span>`;
-  const campos = [...barra.querySelectorAll('[data-f]')];
-  const cambio = (e) => {
-    e.stopPropagation();
-    if (!e.target.dataset.f) return;
-    filtro[e.target.dataset.f] = e.target.value;
-    aplicar();
-  };
-  barra.addEventListener('input', cambio);
-  barra.addEventListener('change', cambio);
-  barra.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.preventDefault(); });
-  barra.querySelector('button').addEventListener('click', () => {
-    campos.forEach((c) => { c.value = ''; filtro[c.dataset.f] = ''; });
-    orden.col = null;
-    aplicar();
-  });
-
   const poner = (el, texto) => { if (el.textContent !== texto) el.textContent = texto; };
 
-  function llenarLista(nombre, textos, comparador) {
-    const sel = barra.querySelector(`[data-f="${nombre}"]`);
-    const cuenta = new Map();
-    textos.forEach((x) => { if (x) cuenta.set(x, (cuenta.get(x) || 0) + 1); });
-    if (filtro[nombre] && !cuenta.has(filtro[nombre])) cuenta.set(filtro[nombre], 0);
-    const opciones = [...cuenta].sort((a, b) => comparador(a[0], b[0]));
-    const firma = JSON.stringify(opciones);
-    if (sel.dataset.firma === firma) return;
-    sel.dataset.firma = firma;
-    sel.replaceChildren(new Option('Todos', ''), ...opciones.map(([v, n]) => new Option(`${v} (${n})`, v)));
-    if (nombre === 'probabilidad') sel.options[0].text = 'Todas';
-    sel.value = filtro[nombre];
-  }
+  // Pone la barra de filtros y el orden por columna a una tabla. Opciones:
+  //   id, requeridas (encabezados que identifican la tabla), columnas (tipo de orden de cada una), campos (HTML de los filtros),
+  //   listas (columnas con lista desplegable: { todos, comparar }), buscarEn (columnas del buscador),
+  //   pasa(val, filtro) = filtros propios, resumen(visibles) = texto extra del conteo, preparar(t) = devuelve un aviso o ''.
+  function tablaConFiltros(op) {
+    const filtro = {}, orden = { col: null, dir: 1 }, posicionOriginal = new WeakMap();
+    let contador = 0, retirado = false, espera = null;
 
-  // Si sigue instalado el script separado de cotizaciones, esta parte se retira para no duplicar la barra.
-  let retirado = false;
-  function hayOtraCopia() {
-    const otra = [...document.querySelectorAll('#tm-cot')].find((b) => b !== barra);
-    if (!otra) return false;
-    retirado = true;
-    observador.disconnect();
-    barra.remove();
-    const aviso = document.createElement('span');
-    aviso.style.cssText = 'color:#b00;flex-basis:100%';
-    aviso.textContent = 'Tienes instalado también el script separado "Cotizaciones abiertas". Elimínalo en Tampermonkey y recarga: ya viene incluido en el de pedidos.';
-    otra.appendChild(aviso);
-    return true;
-  }
-
-  function aplicar() {
-    if (retirado || hayOtraCopia()) return;
-    const t = buscarTabla(['vendedor', 'cliente', 'probabilidad', 'otst', 'total']);
-    if (!t) return;
-    const tabla = t.head.closest('table');
-    if (barra.nextElementSibling !== tabla) tabla.before(barra);
-
-    const sinEnlace = ponerEnlaces(t);
-
-    // Encabezados con clic para ordenar
-    for (const head of t.heads) {
-      [...head.children].forEach((th, i) => {
-        const col = t.columnas[i];
-        if (!COLUMNAS[col]) return;
-        if (!th.classList.contains('tm-ordenable')) {
-          th.classList.add('tm-ordenable');
-          th.title = 'Clic para ordenar';
-          th.addEventListener('click', (e) => {
-            e.preventDefault();
-            if (orden.col !== col) { orden.col = col; orden.dir = 1; }
-            else if (orden.dir === 1) orden.dir = -1;
-            else orden.col = null; // tercer clic: orden original
-            aplicar();
-          });
-        }
-        th.dataset.tmOrden = orden.col === col ? orden.dir : 0;
-      });
-    }
-
-    const texto = (tr, col) => limpio(tr.children[t.columnas.indexOf(col)]?.textContent);
-    t.filas.forEach((tr) => { if (!posicionOriginal.has(tr)) posicionOriginal.set(tr, contador++); });
-
-    llenarLista('vendedor', t.filas.map((tr) => texto(tr, 'vendedor')), comparar);
-    llenarLista('cliente', t.filas.map((tr) => texto(tr, 'cliente')), comparar);
-    llenarLista('probabilidad', t.filas.map((tr) => texto(tr, 'probabilidad')), (a, b) => (NIVELES[sinTildes(b)] || 0) - (NIVELES[sinTildes(a)] || 0));
-
-    // Ordenar (los vacíos siempre al final)
-    const tipo = COLUMNAS[orden.col];
-    const claves = new Map(t.filas.map((tr) => [tr, orden.col ? valorOrden(texto(tr, orden.col), tipo) : null]));
-    const ordenadas = [...t.filas].sort((a, b) => {
-      const x = claves.get(a), y = claves.get(b);
-      let r = 0;
-      if (x === null || y === null) r = (x === null) - (y === null);
-      else r = (tipo === 'texto' ? comparar(x, y) : x - y) * orden.dir;
-      return r || posicionOriginal.get(a) - posicionOriginal.get(b);
+    const barra = document.createElement('div');
+    barra.id = op.id;
+    barra.className = 'tm-filtros';
+    barra.innerHTML = `${op.campos}
+      <button type="button">Limpiar</button>
+      <b class="tm-cuenta"></b>
+      <span class="tm-aviso"></span>`;
+    const campos = [...barra.querySelectorAll('[data-f]')];
+    campos.forEach((c) => { filtro[c.dataset.f] = ''; });
+    const cambio = (e) => {
+      e.stopPropagation();
+      if (!e.target.dataset.f) return;
+      filtro[e.target.dataset.f] = e.target.value;
+      aplicar();
+    };
+    barra.addEventListener('input', cambio);
+    barra.addEventListener('change', cambio);
+    barra.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.preventDefault(); });
+    barra.querySelector('button').addEventListener('click', () => {
+      campos.forEach((c) => { c.value = ''; filtro[c.dataset.f] = ''; });
+      orden.col = null;
+      aplicar();
     });
-    if (ordenadas.some((tr, i) => tr !== t.filas[i])) {
-      const marca = document.createComment('');
-      t.filas[0].before(marca);
-      marca.before(...ordenadas);
-      marca.remove();
+
+    function llenarLista(nombre, textos, { todos, comparar: comparador }) {
+      const sel = barra.querySelector(`[data-f="${nombre}"]`);
+      const cuenta = new Map();
+      textos.forEach((x) => { if (x) cuenta.set(x, (cuenta.get(x) || 0) + 1); });
+      if (filtro[nombre] && !cuenta.has(filtro[nombre])) cuenta.set(filtro[nombre], 0);
+      const opciones = [...cuenta].sort((a, b) => comparador(a[0], b[0]));
+      const firma = JSON.stringify(opciones);
+      if (sel.dataset.firma === firma) return;
+      sel.dataset.firma = firma;
+      sel.replaceChildren(new Option(todos, ''), ...opciones.map(([v, n]) => new Option(`${v} (${n})`, v)));
+      sel.value = filtro[nombre];
     }
 
-    // Filtrar
-    const palabras = sinTildes(filtro.buscar).split(' ').filter(Boolean);
-    const min = numero(filtro.min), max = numero(filtro.max);
-    let visibles = 0, suma = 0;
-    for (const tr of ordenadas) {
-      const total = numero(texto(tr, 'total')) || 0;
-      const conOT = (numero(texto(tr, 'otst')) || 0) > 0;
-      const todo = sinTildes(['n', 'vendedor', 'cliente', 'contacto', 'otst'].map((c) => texto(tr, c)).join(' '));
-      const pasa = palabras.every((p) => todo.includes(p))
-        && ['vendedor', 'cliente', 'probabilidad'].every((c) => !filtro[c] || texto(tr, c) === filtro[c])
-        && (!filtro.ot || (filtro.ot === 'con') === conOT)
-        && (min === null || total >= min) && (max === null || total <= max);
-      tr.classList.toggle('tm-oculta', !pasa);
-      if (!pasa) continue;
-      // Si la página alterna colores con clases odd/even, se reparten de nuevo
-      if (tr.classList.contains('odd') || tr.classList.contains('even')) {
-        tr.classList.toggle('odd', visibles % 2 === 0);
-        tr.classList.toggle('even', visibles % 2 === 1);
-      }
-      visibles++;
-      suma += total;
+    // Si sigue instalado el script separado de cotizaciones, esta barra se retira para no duplicarla.
+    function hayOtraCopia() {
+      const otra = [...document.querySelectorAll('#' + op.id)].find((b) => b !== barra);
+      if (!otra) return false;
+      retirado = true;
+      observador.disconnect();
+      barra.remove();
+      const aviso = document.createElement('span');
+      aviso.style.cssText = 'color:#b00;flex-basis:100%';
+      aviso.textContent = 'Tienes instalado también el script separado "Cotizaciones abiertas". Elimínalo en Tampermonkey y recarga: ya viene incluido en el de pedidos.';
+      otra.appendChild(aviso);
+      return true;
     }
-    poner(barra.querySelector('.tm-cuenta'), `${visibles} de ${t.filas.length} · ${pesos(suma)}`);
-    poner(barra.querySelector('.tm-aviso'), sinEnlace
-      ? `${sinEnlace} OT sin enlace: no encontré la dirección de las OT en la tabla "Pedidos con OTST" de esta página.` : '');
+
+    function aplicar() {
+      if (retirado || hayOtraCopia()) return;
+      const t = buscarTabla(op.requeridas);
+      if (!t) return;
+      const tabla = t.head.closest('table');
+      if (barra.nextElementSibling !== tabla) tabla.before(barra);
+
+      const aviso = op.preparar ? op.preparar(t) : '';
+
+      // Encabezados con clic para ordenar
+      for (const head of t.heads) {
+        [...head.children].forEach((th, i) => {
+          const col = t.columnas[i];
+          if (!op.columnas[col]) return;
+          if (!th.classList.contains('tm-ordenable')) {
+            th.classList.add('tm-ordenable');
+            th.title = 'Clic para ordenar';
+            th.addEventListener('click', (e) => {
+              e.preventDefault();
+              if (orden.col !== col) { orden.col = col; orden.dir = 1; }
+              else if (orden.dir === 1) orden.dir = -1;
+              else orden.col = null; // tercer clic: orden original
+              aplicar();
+            });
+          }
+          th.dataset.tmOrden = orden.col === col ? orden.dir : 0;
+        });
+      }
+
+      const texto = (tr, col) => limpio(tr.children[t.columnas.indexOf(col)]?.textContent);
+      t.filas.forEach((tr) => { if (!posicionOriginal.has(tr)) posicionOriginal.set(tr, contador++); });
+      for (const [col, lista] of Object.entries(op.listas)) llenarLista(col, t.filas.map((tr) => texto(tr, col)), lista);
+
+      // Ordenar (los vacíos siempre al final)
+      const tipo = op.columnas[orden.col];
+      const claves = new Map(t.filas.map((tr) => [tr, orden.col ? valorOrden(texto(tr, orden.col), tipo) : null]));
+      const ordenadas = [...t.filas].sort((a, b) => {
+        const x = claves.get(a), y = claves.get(b);
+        let r = 0;
+        if (x === null || y === null) r = (x === null) - (y === null);
+        else r = (tipo === 'texto' ? comparar(x, y) : x - y) * orden.dir;
+        return r || posicionOriginal.get(a) - posicionOriginal.get(b);
+      });
+      if (ordenadas.some((tr, i) => tr !== t.filas[i])) {
+        const marca = document.createComment('');
+        t.filas[0].before(marca);
+        marca.before(...ordenadas);
+        marca.remove();
+      }
+
+      // Filtrar
+      const palabras = sinTildes(filtro.buscar).split(' ').filter(Boolean);
+      const visibles = [];
+      for (const tr of ordenadas) {
+        const val = (col) => texto(tr, col);
+        const todo = sinTildes(op.buscarEn.map(val).join(' '));
+        const pasa = palabras.every((p) => todo.includes(p))
+          && Object.keys(op.listas).every((c) => !filtro[c] || val(c) === filtro[c])
+          && op.pasa(val, filtro);
+        tr.classList.toggle('tm-oculta', !pasa);
+        if (!pasa) continue;
+        // Si la página alterna colores con clases odd/even, se reparten de nuevo
+        if (tr.classList.contains('odd') || tr.classList.contains('even')) {
+          tr.classList.toggle('odd', visibles.length % 2 === 0);
+          tr.classList.toggle('even', visibles.length % 2 === 1);
+        }
+        visibles.push(val);
+      }
+      poner(barra.querySelector('.tm-cuenta'), `${visibles.length} de ${t.filas.length}${op.resumen(visibles)}`);
+      poner(barra.querySelector('.tm-aviso'), aviso);
+    }
+
+    // La página puede cargar o cambiar las tablas después de abrir
+    const observador = new MutationObserver((muts) => {
+      if (muts.every((m) => m.target.closest?.('.tm-filtros, #tm-panel-pedidos, #tm-modal'))) return;
+      clearTimeout(espera); espera = setTimeout(aplicar, 300);
+    });
+    observador.observe(document.body, { childList: true, subtree: true });
+    espera = setTimeout(aplicar, 300);
   }
 
-  // La página puede cargar o cambiar las tablas después de abrir
-  let espera = null;
-  const observador = new MutationObserver((muts) => {
-    if (muts.every((m) => barra.contains(m.target) || m.target.closest?.('#tm-panel-pedidos, #tm-modal'))) return;
-    clearTimeout(espera); espera = setTimeout(aplicar, 300);
+  // ---------- Cotizaciones abiertas ----------
+  tablaConFiltros({
+    id: 'tm-cot',
+    requeridas: ['vendedor', 'cliente', 'probabilidad', 'otst', 'total'],
+    columnas: COLUMNAS_COT,
+    campos: `
+      <label>Buscar <input type="text" data-f="buscar" placeholder="cliente, contacto, N°, OT…"></label>
+      <label>Vendedor <select data-f="vendedor"></select></label>
+      <label>Cliente <select data-f="cliente"></select></label>
+      <label>Probabilidad <select data-f="probabilidad"></select></label>
+      <label>OT <select data-f="ot"><option value="">Todas</option><option value="con">Con OT</option><option value="sin">Sin OT</option></select></label>
+      <label>Total desde <input type="text" inputmode="numeric" class="tm-valor" data-f="min"></label>
+      <label>hasta <input type="text" inputmode="numeric" class="tm-valor" data-f="max"></label>`,
+    listas: {
+      vendedor: { todos: 'Todos', comparar },
+      cliente: { todos: 'Todos', comparar },
+      probabilidad: { todos: 'Todas', comparar: (a, b) => (NIVELES[sinTildes(b)] || 0) - (NIVELES[sinTildes(a)] || 0) },
+    },
+    buscarEn: ['n', 'vendedor', 'cliente', 'contacto', 'otst'],
+    pasa: (val, f) => {
+      const total = numero(val('total')) || 0, conOT = (numero(val('otst')) || 0) > 0;
+      const min = numero(f.min), max = numero(f.max);
+      return (!f.ot || (f.ot === 'con') === conOT) && (min === null || total >= min) && (max === null || total <= max);
+    },
+    resumen: (visibles) => ` · ${pesos(visibles.reduce((a, val) => a + (numero(val('total')) || 0), 0))}`,
+    preparar: (t) => {
+      const sinEnlace = ponerEnlaces(t);
+      return sinEnlace ? `${sinEnlace} OT sin enlace: no encontré la dirección de las OT en la tabla "Pedidos con OTST" de esta página.` : '';
+    },
   });
-  observador.observe(document.body, { childList: true, subtree: true });
-  espera = setTimeout(aplicar, 300);
+
+  // ---------- Pedidos con OTST ----------
+  // Los filtros solo ocultan filas: el panel sigue contando todos los pedidos de la tabla.
+  const pedidoDe = (val) => ({ fv: val('fv'), facturado: val('facturado'), rmv: val('rmv'), proceso: val('proceso actual') });
+  tablaConFiltros({
+    id: 'tm-ped',
+    requeridas: ['id', 'facturado', 'fv', 'vendedor', 'proceso actual', 'tiempo restante'],
+    columnas: COLUMNAS_PED,
+    campos: `
+      <label>Buscar <input type="text" data-f="buscar" placeholder="pedido, NV, OC, OTST, cliente…"></label>
+      <label>Situación <select data-f="situacion"><option value="">Todas</option><option value="pend">Por facturar</option><option value="listo">Listos para facturar</option><option value="fact">Facturados</option></select></label>
+      <label>Etapa <select data-f="proceso actual"></select></label>
+      <label>Vendedor <select data-f="vendedor"></select></label>
+      <label>Remisión <select data-f="remision"><option value="">Todas</option><option value="con">Con RMV</option><option value="sin">Sin RMV</option></select></label>
+      <label>Plazo <select data-f="plazo"><option value="">Todos</option><option value="tarde">Atrasados</option><option value="bien">A tiempo</option></select></label>
+      <label>Creado hace <select data-f="dias"><option value="">Todos</option><option value="${REGLAS_PEDIDO.diasAlerta}">Más de ${REGLAS_PEDIDO.diasAlerta} días</option><option value="${REGLAS_PEDIDO.diasCritico}">Más de ${REGLAS_PEDIDO.diasCritico} días</option></select></label>`,
+    listas: {
+      'proceso actual': { todos: 'Todas', comparar },
+      vendedor: { todos: 'Todos', comparar },
+    },
+    buscarEn: ['id', 'cot', 'otst', 'oc', 'nv', 'fv', 'rmv', 'cliente', 'vendedor'],
+    pasa: (val, f) => {
+      const p = pedidoDe(val), pendiente = REGLAS_PEDIDO.sinFactura(p);
+      if (f.situacion === 'pend' && !pendiente) return false;
+      if (f.situacion === 'listo' && !(pendiente && REGLAS_PEDIDO.listoParaFacturar(p))) return false;
+      if (f.situacion === 'fact' && pendiente) return false;
+      if (f.remision && (f.remision === 'con') !== REGLAS_PEDIDO.conRemision(p)) return false;
+      if (f.plazo) { const t = tiempo(val('tiempo restante')); if (t === null || (f.plazo === 'tarde') !== (t < 0)) return false; }
+      return !f.dias || diasDesde(val('creado')) > +f.dias;
+    },
+    resumen: (visibles) => ` · ${visibles.filter((val) => REGLAS_PEDIDO.sinFactura(pedidoDe(val))).length} por facturar`,
+  });
 })();
-} catch (e) { console.error('[Cotizaciones]', e); }
+} catch (e) { console.error('[Filtros]', e); }
