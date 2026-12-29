@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cola de Llamadas Sync - Hanna Colombia
 // @namespace    https://intranet.hannacolombia.com/
-// @version      0.9.0
+// @version      0.9.1
 // @description  Conecta la intranet con la app de Servicio Técnico (módulo Llamadas). En el Libro de Trabajo: envía la lista "Esperando Llamada Seguimiento Diagnóstico" completa (y la relee cada 10 min con cualquier pestaña de la intranet abierta; si tu Libro está en «Sólo items de hoy», pide «Todos los items» y lo deja como estaba). En el formulario "Llamada de Seguimiento Diagnóstico": fecha sugerida con la carga real del equipo, calendario con festivos, mensajes rápidos compartidos, avisos de prioritaria y de quién está llamando, llamada agrupada por cliente, avisos de la cotización en SGV (cerrada o con seguimiento del asesor), resultado de la llamada al reprogramar (contestó, no contesta, buzón o gestionado por otro; con aviso de intentos seguidos sin respuesta y reintento al siguiente día hábil) y registro de la llamada en la bitácora al dar Continuar. Lee las «Acciones sobre cotización en SGV» de cada OTST (al abrirla y en segundo plano). Módulo Diagnósticos: cada 10 min lee la lista de OTST en «Diagnóstico» y «Regularización de Morosidad» (deja el filtro de la lista como estaba) y las fichas de esas OTST (equipos y fecha real del diagnóstico). Nunca presiona Continuar por ti (salvo el cierre automático del grupo, si lo activas en la app). En el reporte "Facturación Servicio Técnico In-situ": envía la facturación del mes a Indicadores (y la relee cada 15 min).
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/*
@@ -29,7 +29,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.9.0';
+  const VERSION = '0.9.1';
   const ENDPOINT = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/llamadas-sync';
   const ENDPOINT_DIAG = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/diagnosticos-sync';
   const URL_LIBRO = '/stecnico/libro_trabajo';
@@ -1326,7 +1326,7 @@
   // datos no, porque puede que el cliente todavía no los tenga.
   const RESPONDIO = ['contesto', 'respondio_mensaje'];
   const CASOS = [['cotizacion', 'Cotización'], ['devolucion', 'Devolución'], ['garantia', 'Garantía']];
-  const caso = { tipo: null, garantia_negada: false, fecha: '', direccion: '', aprobado: false };
+  const caso = { tipo: null, garantia_negada: false, direccion: '', aprobado: false };
   let mensajeEscrito = null;     // null = sin tocar: se deduce del texto de la observación
   const dejoMensaje = (area) => (mensajeEscrito !== null ? mensajeEscrito
     : /(deja|dej[oó]|env[ií]a|envi[oó]) (un )?(mensaje|correo|whatsapp)/i.test(area ? area.value : ''));
@@ -1365,15 +1365,14 @@
       fila.appendChild(b);
     });
     bloque.append(tit, fila, casilla('La garantía fue negada (exige llamada)', caso.garantia_negada, (v) => { caso.garantia_negada = v; redibujar(); }));
-    const campo = (tipo, etiqueta, dato) => {
+    const campo = (etiqueta, dato) => {
       const l = document.createElement('label'); l.className = 'r-op';
-      const i = document.createElement('input'); i.type = tipo; i.value = caso[dato]; if (tipo === 'text') i.maxLength = 300;
+      const i = document.createElement('input'); i.type = 'text'; i.value = caso[dato]; i.maxLength = 300;
       i.addEventListener('input', () => { caso[dato] = i.value; });
       l.append(etiqueta, i); bloque.appendChild(l);
     };
-    if (caso.tipo === 'cotizacion') campo('date', 'Fecha de programación', 'fecha');
     if (caso.tipo === 'devolucion' || caso.tipo === 'garantia') {
-      campo('text', 'Dirección de despacho', 'direccion');
+      campo('Dirección de despacho', 'direccion');
       bloque.appendChild(casilla('El cliente aprobó el despacho', caso.aprobado, (v) => { caso.aprobado = v; }));
     }
     caja.appendChild(bloque);
@@ -1384,7 +1383,6 @@
     return {
       mensaje_escrito: SIN_RESPUESTA.includes(resultado) && dejoMensaje(area),
       caso: caso.tipo, garantia_negada: caso.garantia_negada,
-      fecha_programacion: caso.tipo === 'cotizacion' ? caso.fecha || null : null,
       direccion_despacho: conDespacho ? caso.direccion.trim() || null : null,
       despacho_aprobado: conDespacho ? caso.aprobado : null,
     };
