@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pedidos sin factura – conteo, montos y Excel
 // @namespace    automatizaciones-pedidos
-// @version      1.2
+// @version      1.3
 // @description  Libro de trabajo: conteo de pedidos sin factura, montos, meta y Excel; y filtros, orden y enlaces a la OT en "Cotizaciones abiertas".
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/stecnico/libro_trabajo*
@@ -25,12 +25,16 @@ try {
   const CONFIG = {
     columnas: { id: 'ID', creado: 'Creado', facturado: 'Facturado', cot: 'COT', otst: 'OTST', oc: 'OC',
       nv: 'NV', fv: 'FV', rmv: 'RMV', cliente: 'Cliente', vendedor: 'Vendedor', proceso: 'Proceso Actual', tiempo: 'Tiempo Restante' },
-    urlPedido: (id) => `/sgp/item/${id}`,
     urlNV: (nv) => `/basefunctions/documentos/view?tipo=NV&NUMERO=${nv}`,
     // Sin factura = no tiene número de factura en la columna FV (aunque la columna Facturado traiga fecha)
     sinFactura: (f) => esVacio(f.fv) || esVacio(f.facturado),
     // Con remisión = columna RMV con número
     conRemision: (f) => !esVacio(f.rmv),
+    // Listo para facturar = pendiente cuya etapa actual ya es de facturación
+    listoParaFacturar: (f) => /^facturaci[oó]n/i.test(f.proceso),
+    // Alertas por días desde la creación del pedido (solo pendientes)
+    diasAlerta: 30, diasCritico: 90,
+    colorAlerta: '#f0ad4e', colorCritico: '#d9534f',
     // ¿A qué pedidos se les consulta el monto en la NV? 'sin_factura' o 'todos'
     consultarMontoDe: 'sin_factura',
     // Códigos de producto que cuentan para la meta de servicios (empiezan por…)
@@ -79,12 +83,13 @@ try {
   try { cache = JSON.parse(localStorage.getItem(LS_CACHE) || '{}'); } catch (e) { cache = {}; }
   const guardarCache = () => { try { localStorage.setItem(LS_CACHE, JSON.stringify(cache)); } catch (e) { console.warn('[Pedidos] No pude guardar la caché', e); } };
   const vigente = (c) => c && (Date.now() - c.t) < CONFIG.cacheHoras * 3600e3;
-  // Una consulta con error o sin datos no cuenta como hecha: se reintenta en la siguiente consulta
-  const incompleta = (c) => !c || c.error || !c.fechaFact || c.fechaFact === 'Error' || c.fechaFact === 'Sin dato';
+  // Fechas de la tabla: dd.mm.aaaa, dd/mm/aaaa o dd-mm-aaaa
+  const partesFecha = (t) => (t || '').match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
+  const diasDesde = (t) => { const m = partesFecha(t); return m ? Math.floor((Date.now() - new Date(+m[3], +m[2] - 1, +m[1])) / 864e5) : null; };
 
   function limpiarCache(filas) {
     const enTabla = new Set(filas.map((f) => f.id)), limite = Date.now() - CONFIG.borrarCacheDias * 864e5;
-    for (const id of Object.keys(cache)) if (!enTabla.has(id) && !(cache[id]?.t > limite)) delete cache[id];
+    for (const id of Object.keys(cache)) if (!cache[id]?.items || (!enTabla.has(id) && !(cache[id].t > limite))) delete cache[id];
   }
   // Cachés de versiones anteriores del script
   Object.keys(localStorage).filter((k) => k.startsWith('tm_cache_pedidos_v') && k !== LS_CACHE).forEach((k) => localStorage.removeItem(k));
@@ -125,6 +130,9 @@ try {
     return [];
   }
 
+  // Lo guardado de un pedido, si corresponde a su NV actual
+  const datoNV = (f) => { const c = cache[f.id]; return c && (!c.nv || c.nv === f.nv) ? c : null; };
+
   function leerFilas(trHead) {
     const ths = [...trHead.children];
     const idx = {};
@@ -135,15 +143,21 @@ try {
     const filas = [];
     for (const tr of filasDeDatos(trHead)) {
       const tds = tr.children;
-      const f = { tr };
+      const f = { tr, tdId: tds[idx.id] };
       for (const k of Object.keys(CONFIG.columnas)) f[k] = idx[k] != null && tds[idx[k]] ? tds[idx[k]].textContent.replace(/\s+/g, ' ').trim() : '';
       f.id = (f.id.match(/\d+/) || [''])[0];
       f.nv = (f.nv.match(/\d+/) || [''])[0];
       if (!f.id) continue;
       f.sinFactura = CONFIG.sinFactura(f);
       f.conRemision = CONFIG.conRemision(f);
-      const c = cache[f.id] || {};
-      f.fechaFact = c.fechaFact; f.mesFact = c.mesFact; f.monto = c.monto; f.items = c.items || [];
+      f.listo = f.sinFactura && CONFIG.listoParaFacturar(f);
+      f.dias = diasDesde(f.creado);
+      // La columna "Facturado" ya trae la fecha. Sin FV solo indica que se generó la remisión: sigue pendiente.
+      const ff = f.sinFactura ? null : partesFecha(f.facturado);
+      f.fechaFact = ff ? `${ff[1].padStart(2, '0')}/${ff[2].padStart(2, '0')}/${ff[3]}` : 'Pendiente';
+      f.mesFact = ff ? `${MESES[+ff[2] - 1]} ${ff[3]}` : 'Pendiente';
+      const c = datoNV(f) || {};
+      f.monto = c.monto; f.items = c.items || [];
       f.servicios = f.items.filter((it) => it.servicio);
       f.montoServicios = f.servicios.reduce((a, it) => a + (it.valor || 0), 0);
       filas.push(f);
@@ -165,20 +179,6 @@ try {
       throw Object.assign(new Error('la sesión de la intranet venció'), { sesion: true });
     }
     return doc;
-  }
-
-  // Página del pedido: tabla "Evolución Procesos", fila "Facturación", columna "Fin"
-  function leerFechaFacturacion(doc) {
-    for (const tr of doc.querySelectorAll('tr')) {
-      const tds = tr.querySelectorAll('td');
-      if (tds.length >= 3 && norm(tds[0].textContent) === 'facturación') {
-        const fin = tds[2].textContent.trim();
-        const m = fin.match(/(\d{2})\/(\d{2})\/(\d{4})/);
-        if (!m) return { fechaFact: fin || 'Pendiente', mesFact: 'Pendiente' };
-        return { fechaFact: `${m[1]}/${m[2]}/${m[3]}`, mesFact: `${MESES[+m[2] - 1]} ${m[3]}` };
-      }
-    }
-    return { fechaFact: 'Sin dato', mesFact: 'Sin dato' };
   }
 
   const esServicio = (cod) => CONFIG.prefijosServicio.some((p) => (cod || '').toUpperCase().startsWith(p.toUpperCase()));
@@ -266,11 +266,13 @@ try {
     return m.length ? parseMonto(m[m.length - 1][1]) : null;
   }
 
-  // forzar = true vuelve a consultar todo, aunque esté en caché. Devuelve { errores, sesion }.
+  // Lee la NV de cada pedido pendiente. forzar = true vuelve a leer todas, aunque estén en caché.
+  // Devuelve { total, errores, sesion }.
   async function consultar(filas, alAvanzar, forzar = false) {
     const necesitaNV = (f) => f.nv && (CONFIG.consultarMontoDe === 'todos' || f.sinFactura);
-    const faltaNV = (f) => { const c = cache[f.id]; return necesitaNV(f) && (!c.items || c.monto == null); };
-    const tareas = filas.filter((f) => forzar || !vigente(cache[f.id]) || incompleta(cache[f.id]) || faltaNV(f));
+    const falta = (f) => { const c = datoNV(f); return !vigente(c) || c.error || !c.items || c.monto == null; };
+    const tareas = filas.filter((f) => necesitaNV(f) && (forzar || falta(f)));
+    const total = tareas.length;
     let hechas = 0, errores = 0, sesion = false;
     // Varios pedidos pueden compartir la NV: se descarga una sola vez por consulta
     const nvs = new Map();
@@ -286,17 +288,14 @@ try {
       while (tareas.length) {
         const f = tareas.shift();
         // Si algo falla se conserva el último dato bueno, pero marcado con error para reintentarlo
-        const c = Object.assign({}, cache[f.id], { t: Date.now(), error: false });
-        try {
-          try { Object.assign(c, leerFechaFacturacion(await traerHTML(CONFIG.urlPedido(f.id)))); }
-          catch (e) { if (e.sesion) throw e; c.error = true; if (!c.fechaFact) { c.fechaFact = 'Error'; c.mesFact = 'Error'; } }
-          if (necesitaNV(f)) {
-            try { Object.assign(c, await pedirNV(f.nv)); }
-            catch (e) { if (e.sesion) throw e; c.error = true; }
-          }
-        } catch (e) { sesion = true; tareas.length = 0; return; } // sesión vencida: se detiene sin guardar nada de este pedido
+        const c = Object.assign({}, datoNV(f), { t: Date.now(), nv: f.nv, error: false });
+        try { Object.assign(c, await pedirNV(f.nv)); }
+        catch (e) {
+          if (e.sesion) { sesion = true; tareas.length = 0; return; } // sesión vencida: se detiene sin guardar nada de este pedido
+          c.error = true;
+        }
         cache[f.id] = c;
-        if (incompleta(c) || faltaNV(f)) errores++;
+        if (falta(f)) errores++;
         hechas++; alAvanzar(hechas, hechas + tareas.length);
         if (hechas % 10 === 0) guardarCache();
       }
@@ -304,7 +303,7 @@ try {
     await Promise.all(Array.from({ length: CONFIG.consultasEnParalelo }, trabajar));
     limpiarCache(filas);
     guardarCache();
-    return { errores, sesion };
+    return { total, errores, sesion };
   }
 
   // ---------- Agrupaciones ----------
@@ -493,25 +492,28 @@ try {
     let pos = null;
     try { pos = JSON.parse(localStorage.getItem(LS_POS)); } catch (e) {}
     if (pos) {
-      const x = Math.min(Math.max(0, pos.x), window.innerWidth - 120), y = Math.min(Math.max(0, pos.y), window.innerHeight - 40);
+      // Se ajusta a la ventana con el alto real: contraído queda donde se dejó y al abrirlo sube lo necesario
+      const x = Math.max(0, Math.min(pos.x, window.innerWidth - (panel.offsetWidth || 320) - 4));
+      const y = Math.max(0, Math.min(pos.y, window.innerHeight - (panel.offsetHeight || 40) - 4));
       Object.assign(panel.style, { left: x + 'px', top: y + 'px', right: 'auto', bottom: 'auto' });
     } else Object.assign(panel.style, { left: '16px', bottom: '16px', right: 'auto', top: 'auto' });
   }
   aplicarPosicion();
-  let arrastrado = false;
+  let arrastrado = false, moviendo = false;
   panel.addEventListener('mousedown', (e) => {
     if (!e.target.closest('#tm-hdr')) return;
     e.preventDefault();
     const r = panel.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top, x0 = e.clientX, y0 = e.clientY;
-    arrastrado = false;
+    arrastrado = false; moviendo = true;
     const mover = (ev) => {
       if (Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) > 4) arrastrado = true;
       if (!arrastrado) return;
       Object.assign(panel.style, { left: (ev.clientX - dx) + 'px', top: (ev.clientY - dy) + 'px', right: 'auto', bottom: 'auto' });
     };
     const soltar = () => {
+      moviendo = false;
       document.removeEventListener('mousemove', mover); document.removeEventListener('mouseup', soltar);
-      if (arrastrado) { const r2 = panel.getBoundingClientRect(); localStorage.setItem(LS_POS, JSON.stringify({ x: r2.left, y: r2.top })); }
+      if (arrastrado) { const r2 = panel.getBoundingClientRect(); localStorage.setItem(LS_POS, JSON.stringify({ x: r2.left, y: r2.top })); aplicarPosicion(); }
     };
     document.addEventListener('mousemove', mover); document.addEventListener('mouseup', soltar);
   });
@@ -542,26 +544,50 @@ try {
     const montoServ = sin.reduce((a, f) => a + f.montoServicios * f.peso, 0);
     const hayItems = sin.some((f) => f.items.length);
 
+    const listos = sin.filter((f) => f.listo);
+    const montoListos = listos.reduce((a, f) => a + (f.monto || 0) * f.peso, 0);
+    const servListos = listos.reduce((a, f) => a + f.montoServicios * f.peso, 0);
+    const criticos = sin.filter((f) => f.dias > CONFIG.diasCritico), enAlerta = sin.filter((f) => f.dias > CONFIG.diasAlerta);
+    const masViejo = Math.max(0, ...sin.map((f) => f.dias || 0));
+    // Meta del mes si se facturan los servicios de los pedidos listos, y si se factura todo lo pendiente
+    let proyeccion = '';
+    if (metaMes && !metaMes.error && metaMes.meta > 0 && hayItems) {
+      const pct = (extra) => Math.round((metaMes.venta + extra) / metaMes.meta * 100);
+      const falta = metaMes.meta - metaMes.venta - servListos;
+      proyeccion = `<div>Con los servicios listos (${pesos(servListos)}): <b style="color:${falta <= 0 ? '#28a745' : '#a15c00'}">${pct(servListos)}%</b>${metaMes.venta >= metaMes.meta ? '' : falta <= 0 ? ' · alcanza la meta' : ` · faltarían ${pesos(falta)}`}</div>
+        <div style="color:#555">Con todos los servicios pendientes: <b>${pct(montoServ)}%</b></div>`;
+    }
+
+    filas.forEach((f) => {
+      if (!f.tdId) return;
+      const color = !f.sinFactura ? '' : f.dias > CONFIG.diasCritico ? CONFIG.colorCritico : f.dias > CONFIG.diasAlerta ? CONFIG.colorAlerta : '';
+      f.tdId.style.boxShadow = color ? `inset 5px 0 ${color}` : '';
+      f.tdId.title = color ? `Pendiente hace ${f.dias} días` : '';
+    });
     filas.forEach((f) => { f.tr.style.background = !f.sinFactura ? CONFIG.colorPorCerrar : f.conRemision ? CONFIG.colorConRemision : CONFIG.colorSinFactura; });
 
+    const scroll = panel.querySelector('#tm-cuerpo')?.scrollTop || 0;
     panel.innerHTML = `
       <div id="tm-hdr" style="padding:8px 10px;background:#1f6fb2;color:#fff;border-radius:8px 8px 0 0;cursor:move;user-select:none;display:flex;justify-content:space-between" title="Arrastra para mover · clic para contraer · doble clic para volver a la posición inicial">
         <b>Por facturar: ${sin.length} de ${filas.length}</b><span>${colapsado ? '▲' : '▼'}</span></div>
-      <div style="padding:10px;${colapsado ? 'display:none' : ''}">
+      <div id="tm-cuerpo" style="padding:10px;max-height:calc(100vh - 80px);overflow:auto;box-sizing:border-box;${colapsado ? 'display:none' : ''}">
         ${barra(facturados, filas.length, '#1f6fb2', 'Facturados')}
         ${barra(sinConRmv.length, sin.length, '#28a745', 'Pendientes que ya tienen remisión (RMV)')}
         ${sin.length && !sinConRmv.length ? '<small style="color:#888">Ninguno de los pendientes tiene número en la columna RMV.</small>' : ''}
         ${pistaMeta()}
-        ${metaMes && !metaMes.error && hayItems ? `<div style="color:#555">Si se factura lo pendiente de servicios: <b>${Math.round((metaMes.venta + montoServ) / metaMes.meta * 100)}%</b></div>` : ''}
+        ${proyeccion}
+        <div style="margin-top:6px"><b>Listos para facturar: ${listos.length} de ${sin.length}</b>${hayMontos ? ` · <b>${pesos(montoListos)}</b>` : ''}</div>
         <div>Monto por facturar: <b>${hayMontos ? pesos(montoPend) : '—'}</b></div>
         <div>…de eso con remisión: <b>${hayMontos ? pesos(montoConRmv) : '—'}</b></div>
         <div>Servicios por facturar: <b>${hayItems ? `${sinConServ.length} pedidos · ${pesos(montoServ)}` : '—'}</b></div>
         ${sin.length ? `<div style="color:${conMonto < sin.length ? '#a15c00' : '#28a745'}">${conMonto < sin.length ? '⚠ Montos incompletos: ' : 'Montos completos: '}${conMonto} de ${sin.length} pedidos${sinNV ? ` (${sinNV} sin NV)` : ''}</div>` : ''}
+        ${enAlerta.length ? `<div id="tm-antiguos" title="Clic para ver la lista" style="margin-top:6px;padding:4px 6px;border-left:4px solid ${criticos.length ? CONFIG.colorCritico : CONFIG.colorAlerta};background:#fdf3f2;cursor:pointer">${criticos.length ? `<b>${criticos.length}</b> con más de ${CONFIG.diasCritico} días · ` : ''}<b>${enAlerta.length}</b> con más de ${CONFIG.diasAlerta} · el más antiguo: ${masViejo} días</div>` : ''}
         <div style="margin-top:8px;padding-top:6px;border-top:1px solid #eee"><b style="background:${CONFIG.colorPorCerrar};padding:0 4px">Facturados por cerrar: ${porCerrar.length}</b>
           ${etapasCierre.slice(0, 5).map((g) => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${esc(g.nombre)}</span><b>${g.cantidad}</b></div>`).join('')}</div>
         <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-          <button id="tm-consultar" ${consultando ? 'disabled' : ''} title="Consulta lo que falta, lo vencido y lo que dio error">Consultar pedidos y NV</button>
-          <button id="tm-forzar" ${consultando ? 'disabled' : ''} title="Vuelve a consultar todos los pedidos, aunque ya estén guardados">Actualizar todo</button>
+          <button id="tm-consultar" ${consultando ? 'disabled' : ''} title="Lee en las NV los montos que faltan, los vencidos y los que dieron error">Consultar montos</button>
+          <button id="tm-forzar" ${consultando ? 'disabled' : ''} title="Vuelve a leer la NV de todos los pendientes, aunque ya esté guardada">Actualizar todo</button>
+          <button id="tm-listos">Listos para facturar</button>
           <button id="tm-detalle">Ver detalle</button>
           <button id="tm-cierre">Por cerrar</button>
           <button id="tm-excel">Excel</button>
@@ -571,8 +597,13 @@ try {
       </div>`;
 
     panel.querySelector('#tm-hdr').onclick = () => { if (arrastrado) { arrastrado = false; return; } colapsado = !colapsado; render(); };
+    panel.querySelector('#tm-cuerpo').scrollTop = scroll;
+    if (!moviendo) aplicarPosicion();
     animarCarrito();
     panel.querySelector('#tm-cierre').onclick = () => abrirDetalle(leerFilas(tabla), { estado: 'fact', pestana: 'Facturados por cerrar' });
+    panel.querySelector('#tm-listos').onclick = () => abrirDetalle(leerFilas(tabla), { estado: 'listo', pestana: 'Detalle' });
+    const antiguos = panel.querySelector('#tm-antiguos');
+    if (antiguos) antiguos.onclick = () => abrirDetalle(leerFilas(tabla), { estado: 'pend', pestana: 'Por antigüedad' });
     panel.querySelector('#tm-detalle').onclick = () => abrirDetalle(leerFilas(tabla));
     const diag = panel.querySelector('#tm-diag');
     if (diag) diag.onclick = () => {
@@ -588,11 +619,12 @@ try {
       consultando = true; estadoConsulta = 'Consultando…';
       render();
       try {
-        const { errores, sesion } = await consultar(filas, (h, t) => {
+        const { total, errores, sesion } = await consultar(filas, (h, t) => {
           estadoConsulta = `Consultando… ${h}/${t}`;
           const s = panel.querySelector('#tm-estado'); if (s) s.textContent = estadoConsulta;
         }, forzar);
         estadoConsulta = sesion ? 'Consulta detenida: la sesión de la intranet venció. Ingresa de nuevo y repite la consulta.'
+          : !total ? 'Los montos ya estaban al día. Usa "Actualizar todo" para volver a leerlos.'
           : 'Consulta terminada ' + new Date().toLocaleTimeString('es-CO') + (errores ? ` · ${errores} con error o sin datos (vuelve a consultar para reintentar)` : '');
       } catch (e) {
         console.error('[Pedidos]', e); estadoConsulta = 'La consulta falló: ' + e.message;
@@ -603,7 +635,7 @@ try {
   }
 
   // ---------- Ventana de detalle ----------
-  const fechaMes = (t) => { const m = (t || '').match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/); return m ? `${m[3]}-${m[2].padStart(2, '0')}` : ''; };
+  const fechaMes = (t) => { const m = partesFecha(t); return m ? `${m[3]}-${m[2].padStart(2, '0')}` : ''; };
   const nombreMes = (k) => k ? `${MESES[+k.slice(5) - 1]} ${k.slice(0, 4)}` : '';
   const mesFactKey = (f) => fechaMes(f.fechaFact);
 
@@ -616,6 +648,7 @@ try {
       if (fl.tipo !== 'todos' && !f.itemsF.length) return false;
       if (fl.mes) { const k = fl.base === 'fact' ? mesFactKey(f) : fechaMes(f.creado); if (k !== fl.mes) return false; }
       if (fl.estado === 'pend' && !f.sinFactura) return false;
+      if (fl.estado === 'listo' && !f.listo) return false;
       if (fl.estado === 'fact' && f.sinFactura) return false;
       if (fl.buscar) { const q = fl.buscar.toLowerCase(); if (![f.id, f.nv, f.fv, f.rmv, f.cliente, f.vendedor].some((v) => (v || '').toLowerCase().includes(q))) return false; }
       return true;
@@ -653,6 +686,9 @@ try {
         return [['NV', 'Veces repetida', 'Pedidos', 'Pedidos sin factura', 'Cliente', 'Vendedor', 'Monto NV'],
           ...[...m.values()].sort((a, b) => b.ped.length - a.ped.length).map((g) => [g.nv, g.ped.length, g.ped.join(', '), g.pend, g.cliente, g.vendedor, g.monto != null ? Math.round(g.monto) : ''])];
       },
+      'Por antigüedad': () => [['Pedido', 'Días', 'Creado', 'NV', 'Cliente', 'Vendedor', 'Proceso actual', 'Tiempo restante', 'Listo para facturar', 'Monto NV'],
+        ...filas.filter((f) => f.sinFactura).sort((a, b) => (b.dias ?? -1) - (a.dias ?? -1))
+          .map((f) => [f.id, f.dias ?? '', f.creado, f.nv, f.cliente, f.vendedor, f.proceso, f.tiempo, f.listo ? 'Sí' : 'No', f.monto != null ? Math.round(f.monto) : ''])],
       'Códigos NV': () => {
         const m = new Map();
         for (const f of filas) for (const it of f.itemsF) {
@@ -675,12 +711,11 @@ try {
       'Por mes': () => [['Mes/año (creación)', 'Pedidos', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto],
         ...porClave((f) => fechaMes(f.creado)).sort((a, b) => a.k.localeCompare(b.k)).map((g) => [nombreMes(g.k) || g.k, g.n, g.rmv, g.serv, Math.round(g.monto), Math.round(g.montoF)])],
       'Por mes facturación': () => [['Mes/año facturación', 'Pedidos'],
-        ...porClave((f) => mesFactKey(f) || (f.fechaFact ? 'Pendiente' : 'Sin consultar')).sort((a, b) => a.k.localeCompare(b.k)).map((g) => [/^\d{4}-/.test(g.k) ? nombreMes(g.k) : g.k, g.n])],
+        ...porClave((f) => mesFactKey(f) || 'Pendiente').sort((a, b) => a.k.localeCompare(b.k)).map((g) => [/^\d{4}-/.test(g.k) ? nombreMes(g.k) : g.k, g.n])],
       'Facturados por cerrar': () => {
         const fc = filtrar(filasTodas, Object.assign({}, fl, { estado: 'fact' }));
-        const dias = (t) => { const m = (t || '').match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/); return m ? Math.floor((Date.now() - new Date(+m[3], +m[2] - 1, +m[1])) / 864e5) : ''; };
         return [['Pedido', 'Cliente', 'Vendedor', 'Facturado', 'FV', 'RMV', 'Etapa actual', 'Tiempo restante', 'Días desde factura', 'Monto NV'],
-          ...fc.map((f) => [f.id, f.cliente, f.vendedor, f.facturado, f.fv, f.rmv, f.proceso, f.tiempo, dias(f.facturado), f.monto != null ? Math.round(f.monto) : ''])];
+          ...fc.map((f) => [f.id, f.cliente, f.vendedor, f.facturado, f.fv, f.rmv, f.proceso, f.tiempo, diasDesde(f.facturado) ?? '', f.monto != null ? Math.round(f.monto) : ''])];
       },
       'Cierre por etapa': () => [['Etapa actual (facturados)', 'Pedidos', 'Con remisión', 'Pedidos (códigos)'],
         ...agrupar(filtrar(filasTodas, Object.assign({}, fl, { estado: 'fact' })), 'proceso').map((g) => [g.nombre, g.cantidad, g.conRemision, g.ids.join(', ')])],
@@ -698,12 +733,12 @@ try {
         }
         return out;
       },
-      'Detalle': () => [['Pedido', 'Creado', 'Facturado', 'COT', 'OTST', 'OC', 'NV', 'Veces NV', 'FV', 'RMV', 'Cliente', 'Vendedor', 'Proceso actual', 'Fecha facturación', 'Mes facturación', 'Monto NV', 'Tipo servicio', 'Códigos', 'Cantidad ítems', 'Cantidad servicios', etiquetaMonto, 'Estado'],
-        ...filas.map((f) => [f.id, f.creado, f.facturado, f.cot, f.otst, f.oc, f.nv, f.vecesNV > 1 ? `${f.vecesNV} (repetida)` : f.vecesNV, f.fv || '(vacía)', f.rmv, f.cliente, f.vendedor, f.proceso,
+      'Detalle': () => [['Pedido', 'Días', 'Creado', 'Facturado', 'COT', 'OTST', 'OC', 'NV', 'Veces NV', 'FV', 'RMV', 'Cliente', 'Vendedor', 'Proceso actual', 'Fecha facturación', 'Mes facturación', 'Monto NV', 'Tipo servicio', 'Códigos', 'Cantidad ítems', 'Cantidad servicios', etiquetaMonto, 'Estado', 'Listo para facturar'],
+        ...filas.map((f) => [f.id, f.dias ?? '', f.creado, f.facturado, f.cot, f.otst, f.oc, f.nv, f.vecesNV > 1 ? `${f.vecesNV} (repetida)` : f.vecesNV, f.fv || '(vacía)', f.rmv, f.cliente, f.vendedor, f.proceso,
           f.fechaFact || '', f.mesFact || '', f.monto != null ? Math.round(f.monto) : '', tipoTxt(f),
           f.itemsF.map((it) => `${it.codigo} (x${it.cantidad})`).join(', '), f.itemsF.reduce((a, it) => a + it.cantidad, 0),
           f.itemsF.filter((it) => it.servicio).reduce((a, it) => a + it.cantidad, 0), Math.round(f.montoF),
-          !f.sinFactura ? 'Facturado' : f.conRemision ? 'Por facturar (con remisión)' : 'Por facturar'])],
+          !f.sinFactura ? 'Facturado' : f.conRemision ? 'Por facturar (con remisión)' : 'Por facturar', f.listo ? 'Sí' : 'No'])],
     };
   }
 
@@ -731,7 +766,7 @@ try {
         <b>Detalle de pedidos</b>
         <span><button id="tm-m-diagnv" title="Copia el HTML de una NV para revisar el monto">Diagnóstico NV</button> <button id="tm-m-excel">Exportar Excel (con filtros)</button> <button id="tm-m-cerrar">Cerrar</button></span></div>
       <div style="padding:8px 14px;border-bottom:1px solid #eee">
-        Estado: <select id="tm-f-estado" style="${sel}"><option value="pend">Por facturar</option><option value="fact">Facturados</option><option value="todos">Todos</option></select>
+        Estado: <select id="tm-f-estado" style="${sel}"><option value="pend">Por facturar</option><option value="listo">Listos para facturar</option><option value="fact">Facturados</option><option value="todos">Todos</option></select>
         Tipo: <select id="tm-f-tipo" style="${sel}"><option value="todos">Todos los ítems</option><option value="servicios">Solo servicios</option>
           ${CONFIG.tiposServicio.map((t) => `<option value="${t.nombre}">${t.nombre} (${t.prefijos.join('/')})</option>`).join('')}</select>
         Mes/año de: <select id="tm-f-base" style="${sel}"><option value="creado">Creación</option><option value="fact">Facturación</option></select>
@@ -761,9 +796,12 @@ try {
         return orden.asc ? r : -r;
       });
       const montos = cab.map((c, i) => /monto/i.test(c) ? i : -1).filter((i) => i >= 0);
+      // En la hoja de antigüedad (solo pendientes) los días van con el color de la alerta
+      const iDias = nombres[pestana] === 'Por antigüedad' ? cab.indexOf('Días') : -1;
+      const colorDias = (v, i) => i !== iDias ? '' : v > CONFIG.diasCritico ? `;font-weight:bold;color:${CONFIG.colorCritico}` : v > CONFIG.diasAlerta ? ';font-weight:bold;color:#a15c00' : '';
       $('#tm-m-cuerpo').innerHTML = `<table style="border-collapse:collapse;width:100%">
         <thead><tr>${cab.map((c, i) => `<th data-c="${i}" style="text-align:left;border-bottom:2px solid #1f6fb2;padding:4px 6px;cursor:pointer;position:sticky;top:0;background:#fff">${esc(c)} ${orden.col === i ? (orden.asc ? '▲' : '▼') : '↕'}</th>`).join('')}</tr></thead>
-        <tbody>${cuerpo.map((r) => `<tr>${r.map((v, i) => `<td style="border-bottom:1px solid #eee;padding:4px 6px">${esc(montos.includes(i) && v !== '' ? pesos(v) : v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+        <tbody>${cuerpo.map((r) => `<tr>${r.map((v, i) => `<td style="border-bottom:1px solid #eee;padding:4px 6px${colorDias(v, i)}">${esc(montos.includes(i) && v !== '' ? pesos(v) : v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
       $('#tm-m-cuerpo').querySelectorAll('[data-c]').forEach((th) => { th.onclick = () => { const c = +th.dataset.c; orden = { col: c, asc: orden.col === c ? !orden.asc : true }; pintar(); }; });
     };
     $('#tm-f-estado').onchange = (e) => { fl.estado = e.target.value; pintar(); };
@@ -794,7 +832,7 @@ try {
     const libro = XLSX.utils.book_new();
     const cob = cobertura(filas, fl);
     const resumen = [['Filtros del archivo', 'Valor'],
-      ['Estado', { pend: 'Por facturar', fact: 'Facturados', todos: 'Todos' }[fl.estado]],
+      ['Estado', { pend: 'Por facturar', listo: 'Listos para facturar', fact: 'Facturados', todos: 'Todos' }[fl.estado]],
       ['Tipo', fl.tipo === 'todos' ? 'Todos los ítems' : fl.tipo],
       ['Mes', fl.mes ? `${nombreMes(fl.mes)} (${fl.base === 'fact' ? 'facturación' : 'creación'})` : 'Todos'],
       ['Búsqueda', fl.buscar || '(ninguna)'],
@@ -807,7 +845,7 @@ try {
       XLSX.utils.book_append_sheet(libro, hoja, nombre);
     }
     const d = new Date();
-    XLSX.writeFile(libro, `pedidos_${{ pend: 'por_facturar', fact: 'facturados', todos: 'todos' }[fl.estado]}_${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.xlsx`);
+    XLSX.writeFile(libro, `pedidos_${{ pend: 'por_facturar', listo: 'listos_para_facturar', fact: 'facturados', todos: 'todos' }[fl.estado]}_${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.xlsx`);
   }
 
   // Re-lee la tabla cuando la página cambia (filtros, paginación, AJAX)
