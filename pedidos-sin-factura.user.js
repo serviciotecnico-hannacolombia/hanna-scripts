@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pedidos sin factura – conteo, montos y Excel
 // @namespace    automatizaciones-pedidos
-// @version      0.9
-// @description  Lee "Pedidos con OTST", consulta cada pedido (fecha de Facturación) y su NV (monto), muestra avance contra la meta y exporta a Excel.
+// @version      1.0
+// @description  Libro de trabajo: conteo de pedidos sin factura, montos, meta y Excel; y filtros, orden y enlaces a la OT en "Cotizaciones abiertas".
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/stecnico/libro_trabajo*
 // @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
@@ -12,6 +12,12 @@
 // @downloadURL  https://raw.githubusercontent.com/serviciotecnico-hannacolombia/hanna-scripts/main/pedidos-sin-factura.user.js
 // ==/UserScript==
 
+// Son dos partes independientes: si una falla, la otra sigue funcionando.
+
+// ==================================================================
+// PARTE 1: PEDIDOS SIN FACTURA
+// ==================================================================
+try {
 (function () {
   'use strict';
 
@@ -21,8 +27,8 @@
       nv: 'NV', fv: 'FV', rmv: 'RMV', cliente: 'Cliente', vendedor: 'Vendedor', proceso: 'Proceso Actual', tiempo: 'Tiempo Restante' },
     urlPedido: (id) => `/sgp/item/${id}`,
     urlNV: (nv) => `/basefunctions/documentos/view?tipo=NV&NUMERO=${nv}`,
-    // Sin factura = columna Facturado vacía o "-"
-    sinFactura: (f) => esVacio(f.facturado),
+    // Sin factura = no tiene número de factura en la columna FV (aunque la columna Facturado traiga fecha)
+    sinFactura: (f) => esVacio(f.fv) || esVacio(f.facturado),
     // Con remisión = columna RMV con número
     conRemision: (f) => !esVacio(f.rmv),
     // ¿A qué pedidos se les consulta el monto en la NV? 'sin_factura' o 'todos'
@@ -48,7 +54,7 @@
   };
   // ==============================================================
 
-  const LS_META = 'tm_meta_pedidos', LS_META_TIPO = 'tm_meta_tipo', LS_CACHE = 'tm_cache_pedidos_v7';
+  const LS_META = 'tm_meta_pedidos', LS_META_TIPO = 'tm_meta_tipo', LS_CACHE = 'tm_cache_pedidos_v12';
   const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
 
   const esVacio = (v) => { const t = (v || '').trim(); return t === '' || t === '-' || t === '--'; };
@@ -74,10 +80,17 @@
   const vigente = (c) => c && (Date.now() - c.t) < CONFIG.cacheHoras * 3600e3;
 
   // ---------- Lectura de la tabla principal ----------
+  // Texto de un encabezado sin botones/filtros/íconos que otros scripts le agreguen
+  function textoEncabezado(th) {
+    const limpio = th.cloneNode(true);
+    limpio.querySelectorAll('select,option,button,input,svg').forEach((x) => x.remove());
+    return norm(limpio.textContent).replace(/[^a-záéíóúñ0-9 ]/gi, '').trim();
+  }
+
   // Fila de encabezado: la que tiene "Facturado", "FV" y "Vendedor" (sean th o td).
   function encontrarTabla() {
     for (const tr of document.querySelectorAll('tr')) {
-      const heads = [...tr.children].map((c) => norm(c.textContent));
+      const heads = [...tr.children].map(textoEncabezado);
       if (heads.includes('facturado') && heads.includes('fv') && heads.includes('vendedor')) return tr;
     }
     return null;
@@ -106,7 +119,7 @@
     const ths = [...trHead.children];
     const idx = {};
     ths.forEach((th, i) => {
-      const n = norm(th.textContent);
+      const n = textoEncabezado(th);
       for (const [k, nombre] of Object.entries(CONFIG.columnas)) if (n === norm(nombre)) idx[k] = i;
     });
     const filas = [];
@@ -125,6 +138,10 @@
       f.montoServicios = f.servicios.reduce((a, it) => a + (it.valor || 0), 0);
       filas.push(f);
     }
+    // ¿Cuántos pedidos comparten la misma NV? El monto se reparte entre ellos para no sumarlo dos veces.
+    const veces = {};
+    filas.forEach((f) => { if (f.nv) veces[f.nv] = (veces[f.nv] || 0) + 1; });
+    filas.forEach((f) => { f.vecesNV = f.nv ? veces[f.nv] : 0; f.peso = f.vecesNV > 1 ? 1 / f.vecesNV : 1; });
     return filas;
   }
 
@@ -172,6 +189,20 @@
       // numérica más a la derecha con valores grandes (pesos).
       const suma = (i) => filas.reduce((a, tds) => a + (parseMonto(tds[i]?.textContent) || 0), 0);
       let iVal = col(/(valor|precio|vr\.?|vlr\.?)\s*(total|neto)|^total|^subtotal|^importe/);
+      // NV de Hanna: Cantidad · Precio (unitario) · D% → valor = cantidad × precio × (1 − D%)
+      const iPrecio = heads.findIndex((h) => /precio|unitario|valor\s*unit|vr\.?\s*unit/.test(h) && !/total|neto/.test(h));
+      const iDcto = heads.findIndex((h) => /^d\s*%$|^%\s*d|dcto|^dto|descuento/.test(h));
+      const pct = (t) => { const n = parseFloat(String(t || '').replace('%', '').replace(',', '.').trim()); return isNaN(n) ? 0 : n; };
+      if ((iVal < 0 || suma(iVal) === 0) && iPrecio >= 0) {
+        return filas.map((tds) => {
+          const codigo = tds[iCod].textContent.trim();
+          const cantidad = iCant >= 0 ? parseMonto(tds[iCant].textContent) || 0 : 1;
+          const precio = parseMonto(tds[iPrecio]?.textContent) || 0;
+          const dcto = iDcto >= 0 ? pct(tds[iDcto]?.textContent) : 0;
+          return { codigo, descripcion: iDesc >= 0 ? tds[iDesc].textContent.trim() : '', cantidad, precio, dcto,
+            valor: cantidad * precio * (1 - dcto / 100), servicio: esServicio(codigo), tipo: tipoDe(codigo) };
+        });
+      }
       if (iVal < 0 || suma(iVal) === 0) {
         iVal = -1;
         for (let i = heads.length - 1; i >= 0; i--) {
@@ -221,7 +252,8 @@
   }
 
   async function consultar(filas, alAvanzar) {
-    const tareas = filas.filter((f) => !vigente(cache[f.id]));
+    const necesitaNV = (f) => f.nv && (CONFIG.consultarMontoDe === 'todos' || f.sinFactura);
+    const tareas = filas.filter((f) => !vigente(cache[f.id]) || (necesitaNV(f) && !cache[f.id].items));
     let hechas = 0;
     const trabajar = async () => {
       while (tareas.length) {
@@ -248,7 +280,7 @@
     for (const f of lista) {
       const k = f[clave] || '(vacío)';
       const g = m.get(k) || { nombre: k, cantidad: 0, conRemision: 0, monto: 0, ids: [] };
-      g.cantidad++; if (f.conRemision) g.conRemision++; g.monto += f.monto || 0; g.ids.push(f.id);
+      g.cantidad++; if (f.conRemision) g.conRemision++; g.monto += (f.monto || 0) * f.peso; g.ids.push(f.id);
       m.set(k, g);
     }
     return [...m.values()].sort((a, b) => b.cantidad - a.cantidad);
@@ -408,6 +440,7 @@
 
   // ---------- Panel flotante ----------
   const panel = document.createElement('div');
+  panel.id = 'tm-panel-pedidos';
   panel.style.cssText = 'position:fixed;z-index:99999;width:320px;background:#fff;border:1px solid #ccc;' +
     'border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.2);font:13px Arial,sans-serif;color:#222';
   let colapsado = false, estadoConsulta = '';
@@ -459,11 +492,11 @@
     const facturados = filas.length - sin.length;
     const porCerrar = filas.filter((f) => !f.sinFactura);
     const etapasCierre = agrupar(porCerrar, 'proceso');
-    const montoPend = sin.reduce((s, f) => s + (f.monto || 0), 0);
-    const montoConRmv = sinConRmv.reduce((s, f) => s + (f.monto || 0), 0);
+    const montoPend = sin.reduce((s, f) => s + (f.monto || 0) * f.peso, 0);
+    const montoConRmv = sinConRmv.reduce((s, f) => s + (f.monto || 0) * f.peso, 0);
     const hayMontos = sin.some((f) => f.monto != null);
     const sinConServ = sin.filter((f) => f.servicios.length);
-    const montoServ = sin.reduce((a, f) => a + f.montoServicios, 0);
+    const montoServ = sin.reduce((a, f) => a + f.montoServicios * f.peso, 0);
     const hayItems = sin.some((f) => f.items.length);
 
     filas.forEach((f) => { f.tr.style.background = !f.sinFactura ? CONFIG.colorPorCerrar : f.conRemision ? CONFIG.colorConRemision : CONFIG.colorSinFactura; });
@@ -522,12 +555,13 @@
   function filtrar(filas, fl) {
     return filas.map((f) => {
       const items = fl.tipo === 'todos' ? f.items : fl.tipo === 'servicios' ? f.items.filter((it) => it.servicio) : f.items.filter((it) => (it.tipo || tipoDe(it.codigo)) === fl.tipo);
-      return Object.assign(Object.create(null), f, { itemsF: items, montoF: items.reduce((a, it) => a + (it.valor || 0), 0) });
+      return Object.assign(Object.create(null), f, { itemsF: items, montoF: items.reduce((a, it) => a + (it.valor || 0), 0) * f.peso });
     }).filter((f) => {
       if (fl.tipo !== 'todos' && !f.itemsF.length) return false;
       if (fl.mes) { const k = fl.base === 'fact' ? mesFactKey(f) : fechaMes(f.creado); if (k !== fl.mes) return false; }
       if (fl.estado === 'pend' && !f.sinFactura) return false;
       if (fl.estado === 'fact' && f.sinFactura) return false;
+      if (fl.buscar) { const q = fl.buscar.toLowerCase(); if (![f.id, f.nv, f.fv, f.rmv, f.cliente, f.vendedor].some((v) => (v || '').toLowerCase().includes(q))) return false; }
       return true;
     });
   }
@@ -539,16 +573,27 @@
       const m = new Map();
       for (const f of filas) {
         const k = clave(f) || '(vacío)';
-        const g = m.get(k) || { k, n: 0, rmv: 0, serv: 0, monto: 0, montoF: 0, ids: [] };
-        g.n++; if (f.conRemision) g.rmv++; if (f.itemsF.some((it) => it.servicio)) g.serv++;
-        g.monto += f.monto || 0; g.montoF += f.montoF; g.ids.push(f.id); m.set(k, g);
+        const g = m.get(k) || { k, n: 0, rmv: 0, serv: 0, monto: 0, montoF: 0, ids: [], nvs: new Map() };
+        g.n++; if (f.nv) g.nvs.set(f.nv, (g.nvs.get(f.nv) || 0) + 1); if (f.conRemision) g.rmv++; if (f.itemsF.some((it) => it.servicio)) g.serv++;
+        g.monto += (f.monto || 0) * f.peso; g.montoF += f.montoF; g.ids.push(f.id); m.set(k, g);
       }
       return [...m.values()];
     };
     const etiquetaMonto = fl.tipo === 'todos' ? 'Monto ítems' : `Monto ${fl.tipo}`;
     return {
-      'Por vendedor': [['Vendedor', 'Pedidos', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto, 'Pedidos (códigos)'],
-        ...porClave((f) => f.vendedor).sort((a, b) => b.n - a.n).map((g) => [g.k, g.n, g.rmv, g.serv, Math.round(g.monto), Math.round(g.montoF), g.ids.join(', ')])],
+      'Por vendedor': [['Vendedor', 'Pedidos', 'NV distintas', 'Con remisión', 'Con servicios', 'Monto NV', etiquetaMonto, 'Números de NV', 'NV repetidas'],
+        ...porClave((f) => f.vendedor).sort((a, b) => b.n - a.n).map((g) => [g.k, g.n, g.nvs.size, g.rmv, g.serv, Math.round(g.monto), Math.round(g.montoF),
+          [...g.nvs.keys()].join(', '), [...g.nvs].filter(([, v]) => v > 1).map(([nv, v]) => `${nv} (x${v})`).join(', ')])],
+      'NV repetidas': (() => {
+        const m = new Map();
+        for (const f of filtrar(filasTodas, Object.assign({}, fl, { estado: 'todos' }))) {
+          if (!f.nv || f.vecesNV < 2) continue;
+          const g = m.get(f.nv) || { nv: f.nv, ped: [], cliente: f.cliente, vendedor: f.vendedor, monto: f.monto, pend: 0 };
+          g.ped.push(f.id); if (f.sinFactura) g.pend++; m.set(f.nv, g);
+        }
+        return [['NV', 'Veces repetida', 'Pedidos', 'Pedidos sin factura', 'Cliente', 'Vendedor', 'Monto NV'],
+          ...[...m.values()].sort((a, b) => b.ped.length - a.ped.length).map((g) => [g.nv, g.ped.length, g.ped.join(', '), g.pend, g.cliente, g.vendedor, g.monto != null ? Math.round(g.monto) : ''])];
+      })(),
       'Códigos NV': (() => {
         const m = new Map();
         for (const f of filas) for (const it of f.itemsF) {
@@ -582,10 +627,22 @@
         ...agrupar(filtrar(filasTodas, Object.assign({}, fl, { estado: 'fact' })), 'proceso').map((g) => [g.nombre, g.cantidad, g.conRemision, g.ids.join(', ')])],
       'Por proceso': [['Proceso actual', 'Pedidos', 'Con remisión', 'Monto NV'],
         ...porClave((f) => f.proceso).sort((a, b) => b.n - a.n).map((g) => [g.k, g.n, g.rmv, Math.round(g.monto)])],
-      'Detalle': [['Pedido', 'Creado', 'Facturado', 'COT', 'OTST', 'OC', 'NV', 'FV', 'RMV', 'Cliente', 'Vendedor', 'Proceso actual', 'Fecha facturación', 'Mes facturación', 'Monto NV', 'Tipo servicio', 'Códigos', etiquetaMonto, 'Estado'],
-        ...filas.map((f) => [f.id, f.creado, f.facturado, f.cot, f.otst, f.oc, f.nv, f.fv, f.rmv, f.cliente, f.vendedor, f.proceso,
+      'Productos por NV': (() => {
+        const vistas = new Set(), out = [['NV', 'Pedido(s)', 'Cliente', 'Vendedor', 'Código', 'Descripción', 'Tipo', 'Cantidad', 'Precio unit.', 'D%', 'Monto línea']];
+        for (const f of filas) {
+          if (!f.nv || vistas.has(f.nv)) continue; // una NV repetida se lista una sola vez
+          vistas.add(f.nv);
+          const peds = filas.filter((x) => x.nv === f.nv).map((x) => x.id).join(', ');
+          for (const it of f.itemsF) out.push([f.nv, peds, f.cliente, f.vendedor, it.codigo, it.descripcion, it.servicio ? (it.tipo || tipoDe(it.codigo)) : 'Producto',
+            it.cantidad, it.precio != null ? Math.round(it.precio) : '', it.dcto ?? '', Math.round(it.valor)]);
+        }
+        return out;
+      })(),
+      'Detalle': [['Pedido', 'Creado', 'Facturado', 'COT', 'OTST', 'OC', 'NV', 'Veces NV', 'FV', 'RMV', 'Cliente', 'Vendedor', 'Proceso actual', 'Fecha facturación', 'Mes facturación', 'Monto NV', 'Tipo servicio', 'Códigos', 'Cantidad ítems', 'Cantidad servicios', etiquetaMonto, 'Estado'],
+        ...filas.map((f) => [f.id, f.creado, f.facturado, f.cot, f.otst, f.oc, f.nv, f.vecesNV > 1 ? `${f.vecesNV} (repetida)` : f.vecesNV, f.fv || '(vacía)', f.rmv, f.cliente, f.vendedor, f.proceso,
           f.fechaFact || '', f.mesFact || '', f.monto != null ? Math.round(f.monto) : '', tipoTxt(f),
-          f.itemsF.map((it) => it.codigo).join(', '), Math.round(f.montoF),
+          f.itemsF.map((it) => `${it.codigo} (x${it.cantidad})`).join(', '), f.itemsF.reduce((a, it) => a + it.cantidad, 0),
+          f.itemsF.filter((it) => it.servicio).reduce((a, it) => a + it.cantidad, 0), Math.round(f.montoF),
           !f.sinFactura ? 'Facturado' : f.conRemision ? 'Por facturar (con remisión)' : 'Por facturar'])],
     };
   }
@@ -612,6 +669,7 @@
           ${CONFIG.tiposServicio.map((t) => `<option value="${t.nombre}">${t.nombre} (${t.prefijos.join('/')})</option>`).join('')}</select>
         Mes/año de: <select id="tm-f-base" style="${sel}"><option value="creado">Creación</option><option value="fact">Facturación</option></select>
         <select id="tm-f-mes" style="${sel}"></select>
+        <input id="tm-f-buscar" placeholder="Buscar pedido, NV, cliente…" style="padding:3px;width:180px;margin-right:8px">
         <span id="tm-f-res" style="color:#555"></span>
       </div>
       <div id="tm-m-tabs" style="padding:8px 14px;display:flex;gap:6px;flex-wrap:wrap"></div>
@@ -644,6 +702,8 @@
     $('#tm-f-tipo').onchange = (e) => { fl.tipo = e.target.value; pintar(); };
     $('#tm-f-base').onchange = (e) => { fl.base = e.target.value; fl.mes = ''; llenarMeses(); pintar(); };
     $('#tm-f-mes').onchange = (e) => { fl.mes = e.target.value; pintar(); };
+    $('#tm-f-buscar').value = fl.buscar || '';
+    $('#tm-f-buscar').oninput = (e) => { fl.buscar = e.target.value.trim(); pintar(); };
     $('#tm-m-cerrar').onclick = () => modal.remove();
     $('#tm-m-diagnv').onclick = async (e) => {
       const f = filas.find((x) => x.nv && x.items && x.items.length) || filas.find((x) => x.nv);
@@ -675,10 +735,297 @@
   // Re-lee la tabla cuando la página cambia (filtros, paginación, AJAX)
   let t;
   new MutationObserver((muts) => {
-    if (muts.every((m) => panel.contains(m.target) || document.getElementById('tm-modal')?.contains(m.target))) return;
+    if (muts.every((m) => panel.contains(m.target) || m.target.closest?.('#tm-cot') || document.getElementById('tm-modal')?.contains(m.target))) return;
     clearTimeout(t); t = setTimeout(render, 500);
   }).observe(document.body, { childList: true, subtree: true });
   render();
   actualizarMetaMes();
   setInterval(actualizarMetaMes, CONFIG.refrescarMetaCadaMin * 60e3);
 })();
+} catch (e) { console.error('[Pedidos]', e); }
+
+// ==================================================================
+// PARTE 2: COTIZACIONES ABIERTAS
+// ==================================================================
+try {
+(function () {
+  'use strict';
+
+  // ======================= CONFIGURACIÓN =======================
+  const CONFIG = {
+    // Dirección de una OT, con {OT} donde va el número. Vacío = se copia de los enlaces
+    // que ya trae la columna OTST de la tabla "Pedidos con OTST" de esta misma página.
+    urlOT: '',
+    abrirEnPestanaNueva: true,
+  };
+  // ==============================================================
+
+  const LS_URL = 'tm_cot_url_ot';
+  // Columnas de la tabla y cómo se ordena cada una
+  const COLUMNAS = {
+    'n': 'numero', 'creación': 'fecha', 'vendedor': 'texto', 'cliente': 'texto', 'contacto': 'texto',
+    'probabilidad': 'nivel', 'otst': 'numero', 'total': 'numero', 'estado': 'texto', 'seguimiento': 'fecha', 'cierre': 'fecha',
+  };
+  const NIVELES = { baja: 1, media: 2, alta: 3 };
+
+  const limpio = (t) => (t || '').replace(/\s+/g, ' ').trim();
+  const sinTildes = (t) => limpio(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const pesos = (n) => '$ ' + Math.round(n).toLocaleString('es-CO');
+  const comparar = new Intl.Collator('es', { numeric: true, sensitivity: 'base' }).compare;
+
+  // "$3.084.444" → 3084444 · "$3.084.444,50" → 3084444.5
+  function numero(t) {
+    const s = (t || '').replace(/[^\d.,-]/g, '').replace(/\./g, '').replace(',', '.');
+    const n = parseFloat(s);
+    return isNaN(n) ? null : n;
+  }
+  function fecha(t) {
+    const m = (t || '').match(/(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})/);
+    return m ? +m[3] * 10000 + +m[2] * 100 + +m[1] : null;
+  }
+  function valorOrden(texto, tipo) {
+    if (tipo === 'numero') return numero(texto);
+    if (tipo === 'fecha') return fecha(texto);
+    if (tipo === 'nivel') return NIVELES[sinTildes(texto)] || null;
+    return limpio(texto) || null;
+  }
+
+  // ---------- Lectura de tablas ----------
+  function encabezados(tr) {
+    return [...tr.children].map((c) => limpio(c.textContent).toLowerCase().replace(/[^a-záéíóúñ0-9 ]/g, '').trim());
+  }
+  function filasDe(trHead) {
+    const n = trHead.children.length;
+    return [...trHead.closest('table').querySelectorAll('tr')]
+      .filter((tr) => tr !== trHead && tr.querySelectorAll(':scope > td').length >= n - 1);
+  }
+  // Puede haber dos encabezados iguales: el real y una copia fija que la página muestra al bajar.
+  function buscarTabla(requeridas) {
+    const heads = [];
+    for (const tr of document.querySelectorAll('tr')) {
+      if (tr.children.length < requeridas.length) continue;
+      const h = encabezados(tr);
+      if (requeridas.every((c) => h.includes(c))) heads.push(tr);
+    }
+    const head = heads.find((tr) => filasDe(tr).length);
+    return head ? { head, heads, columnas: encabezados(head), filas: filasDe(head) } : null;
+  }
+
+  // ---------- Enlaces a la OT ----------
+  // Mira los enlaces de la columna OTST en "Pedidos con OTST" y deduce la dirección.
+  function aprenderEnlaces() {
+    const exactos = new Map(), votos = new Map();
+    const t = buscarTabla(['otst', 'facturado', 'nv']);
+    if (t) {
+      const i = t.columnas.indexOf('otst');
+      for (const tr of t.filas) {
+        const a = tr.children[i] && tr.children[i].querySelector('a[href]');
+        const ot = a && limpio(a.textContent);
+        if (!ot || !/^\d+$/.test(ot) || !/^https?:$/.test(a.protocol)) continue;
+        exactos.set(ot, a.href);
+        const plantilla = a.href.replace(new RegExp(`(?<!\\d)${ot}(?!\\d)`, 'g'), '{OT}');
+        if (plantilla !== a.href) votos.set(plantilla, (votos.get(plantilla) || 0) + 1);
+      }
+    }
+    let plantilla = CONFIG.urlOT;
+    if (!plantilla && votos.size) {
+      plantilla = [...votos].sort((a, b) => b[1] - a[1])[0][0];
+      localStorage.setItem(LS_URL, plantilla);
+    }
+    if (!plantilla) plantilla = localStorage.getItem(LS_URL) || '';
+    return (ot) => (!CONFIG.urlOT && exactos.get(ot)) || (plantilla ? plantilla.split('{OT}').join(ot) : '');
+  }
+
+  // Devuelve cuántas OT quedaron sin enlace
+  function ponerEnlaces(t) {
+    const i = t.columnas.indexOf('otst');
+    const pendientes = t.filas.map((tr) => tr.children[i])
+      .filter((td) => td && !td.querySelector('a') && /^[1-9]\d*$/.test(limpio(td.textContent)));
+    if (!pendientes.length) return 0;
+    const urlDe = aprenderEnlaces();
+    let faltan = 0;
+    for (const td of pendientes) {
+      const ot = limpio(td.textContent), url = urlDe(ot);
+      if (!url) { faltan++; continue; }
+      const a = document.createElement('a');
+      a.href = url;
+      a.textContent = ot;
+      a.title = 'Abrir la OT ' + ot;
+      if (CONFIG.abrirEnPestanaNueva) { a.target = '_blank'; a.rel = 'noopener'; }
+      td.replaceChildren(a);
+    }
+    return faltan;
+  }
+
+  // ---------- Barra de filtros ----------
+  const filtro = { buscar: '', vendedor: '', cliente: '', probabilidad: '', ot: '', min: '', max: '' };
+  const orden = { col: null, dir: 1 };
+  const posicionOriginal = new WeakMap();
+  let contador = 0;
+
+  const estilos = document.createElement('style');
+  estilos.textContent = `
+    #tm-cot { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px; margin:6px 0; background:#f3f7fb; border:1px solid #cfe0ee; border-radius:5px; font-size:12px; }
+    #tm-cot label { display:inline-flex; gap:4px; align-items:center; margin:0; font-weight:normal; }
+    #tm-cot select, #tm-cot input { font-size:12px; padding:2px 4px; margin:0; width:auto; max-width:220px; }
+    #tm-cot input.tm-valor { width:95px; }
+    #tm-cot .tm-aviso { color:#a15c00; flex-basis:100%; }
+    #tm-cot .tm-aviso:empty { display:none; }
+    .tm-ordenable { cursor:pointer; }
+    .tm-ordenable:hover { text-decoration:underline; }
+    .tm-ordenable::after { content:' ↕'; color:#9db4c6; font-weight:normal; }
+    .tm-ordenable[data-tm-orden="1"]::after { content:' ▲'; color:#1f6fb2; }
+    .tm-ordenable[data-tm-orden="-1"]::after { content:' ▼'; color:#1f6fb2; }
+    tr.tm-oculta { display:none !important; }`;
+  document.head.appendChild(estilos);
+
+  const barra = document.createElement('div');
+  barra.id = 'tm-cot';
+  barra.innerHTML = `
+    <label>Buscar <input type="text" data-f="buscar" placeholder="cliente, contacto, N°, OT…"></label>
+    <label>Vendedor <select data-f="vendedor"></select></label>
+    <label>Cliente <select data-f="cliente"></select></label>
+    <label>Probabilidad <select data-f="probabilidad"></select></label>
+    <label>OT <select data-f="ot"><option value="">Todas</option><option value="con">Con OT</option><option value="sin">Sin OT</option></select></label>
+    <label>Total desde <input type="text" inputmode="numeric" class="tm-valor" data-f="min"></label>
+    <label>hasta <input type="text" inputmode="numeric" class="tm-valor" data-f="max"></label>
+    <button type="button">Limpiar</button>
+    <b class="tm-cuenta"></b>
+    <span class="tm-aviso"></span>`;
+  const campos = [...barra.querySelectorAll('[data-f]')];
+  const cambio = (e) => {
+    e.stopPropagation();
+    if (!e.target.dataset.f) return;
+    filtro[e.target.dataset.f] = e.target.value;
+    aplicar();
+  };
+  barra.addEventListener('input', cambio);
+  barra.addEventListener('change', cambio);
+  barra.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.preventDefault(); });
+  barra.querySelector('button').addEventListener('click', () => {
+    campos.forEach((c) => { c.value = ''; filtro[c.dataset.f] = ''; });
+    orden.col = null;
+    aplicar();
+  });
+
+  const poner = (el, texto) => { if (el.textContent !== texto) el.textContent = texto; };
+
+  function llenarLista(nombre, textos, comparador) {
+    const sel = barra.querySelector(`[data-f="${nombre}"]`);
+    const cuenta = new Map();
+    textos.forEach((x) => { if (x) cuenta.set(x, (cuenta.get(x) || 0) + 1); });
+    if (filtro[nombre] && !cuenta.has(filtro[nombre])) cuenta.set(filtro[nombre], 0);
+    const opciones = [...cuenta].sort((a, b) => comparador(a[0], b[0]));
+    const firma = JSON.stringify(opciones);
+    if (sel.dataset.firma === firma) return;
+    sel.dataset.firma = firma;
+    sel.replaceChildren(new Option('Todos', ''), ...opciones.map(([v, n]) => new Option(`${v} (${n})`, v)));
+    if (nombre === 'probabilidad') sel.options[0].text = 'Todas';
+    sel.value = filtro[nombre];
+  }
+
+  // Si sigue instalado el script separado de cotizaciones, esta parte se retira para no duplicar la barra.
+  let retirado = false;
+  function hayOtraCopia() {
+    const otra = [...document.querySelectorAll('#tm-cot')].find((b) => b !== barra);
+    if (!otra) return false;
+    retirado = true;
+    observador.disconnect();
+    barra.remove();
+    const aviso = document.createElement('span');
+    aviso.style.cssText = 'color:#b00;flex-basis:100%';
+    aviso.textContent = 'Tienes instalado también el script separado "Cotizaciones abiertas". Elimínalo en Tampermonkey y recarga: ya viene incluido en el de pedidos.';
+    otra.appendChild(aviso);
+    return true;
+  }
+
+  function aplicar() {
+    if (retirado || hayOtraCopia()) return;
+    const t = buscarTabla(['vendedor', 'cliente', 'probabilidad', 'otst', 'total']);
+    if (!t) return;
+    const tabla = t.head.closest('table');
+    if (barra.nextElementSibling !== tabla) tabla.before(barra);
+
+    const sinEnlace = ponerEnlaces(t);
+
+    // Encabezados con clic para ordenar
+    for (const head of t.heads) {
+      [...head.children].forEach((th, i) => {
+        const col = t.columnas[i];
+        if (!COLUMNAS[col]) return;
+        if (!th.classList.contains('tm-ordenable')) {
+          th.classList.add('tm-ordenable');
+          th.title = 'Clic para ordenar';
+          th.addEventListener('click', (e) => {
+            e.preventDefault();
+            if (orden.col !== col) { orden.col = col; orden.dir = 1; }
+            else if (orden.dir === 1) orden.dir = -1;
+            else orden.col = null; // tercer clic: orden original
+            aplicar();
+          });
+        }
+        th.dataset.tmOrden = orden.col === col ? orden.dir : 0;
+      });
+    }
+
+    const texto = (tr, col) => limpio(tr.children[t.columnas.indexOf(col)]?.textContent);
+    t.filas.forEach((tr) => { if (!posicionOriginal.has(tr)) posicionOriginal.set(tr, contador++); });
+
+    llenarLista('vendedor', t.filas.map((tr) => texto(tr, 'vendedor')), comparar);
+    llenarLista('cliente', t.filas.map((tr) => texto(tr, 'cliente')), comparar);
+    llenarLista('probabilidad', t.filas.map((tr) => texto(tr, 'probabilidad')), (a, b) => (NIVELES[sinTildes(b)] || 0) - (NIVELES[sinTildes(a)] || 0));
+
+    // Ordenar (los vacíos siempre al final)
+    const tipo = COLUMNAS[orden.col];
+    const claves = new Map(t.filas.map((tr) => [tr, orden.col ? valorOrden(texto(tr, orden.col), tipo) : null]));
+    const ordenadas = [...t.filas].sort((a, b) => {
+      const x = claves.get(a), y = claves.get(b);
+      let r = 0;
+      if (x === null || y === null) r = (x === null) - (y === null);
+      else r = (tipo === 'texto' ? comparar(x, y) : x - y) * orden.dir;
+      return r || posicionOriginal.get(a) - posicionOriginal.get(b);
+    });
+    if (ordenadas.some((tr, i) => tr !== t.filas[i])) {
+      const marca = document.createComment('');
+      t.filas[0].before(marca);
+      marca.before(...ordenadas);
+      marca.remove();
+    }
+
+    // Filtrar
+    const palabras = sinTildes(filtro.buscar).split(' ').filter(Boolean);
+    const min = numero(filtro.min), max = numero(filtro.max);
+    let visibles = 0, suma = 0;
+    for (const tr of ordenadas) {
+      const total = numero(texto(tr, 'total')) || 0;
+      const conOT = (numero(texto(tr, 'otst')) || 0) > 0;
+      const todo = sinTildes(['n', 'vendedor', 'cliente', 'contacto', 'otst'].map((c) => texto(tr, c)).join(' '));
+      const pasa = palabras.every((p) => todo.includes(p))
+        && ['vendedor', 'cliente', 'probabilidad'].every((c) => !filtro[c] || texto(tr, c) === filtro[c])
+        && (!filtro.ot || (filtro.ot === 'con') === conOT)
+        && (min === null || total >= min) && (max === null || total <= max);
+      tr.classList.toggle('tm-oculta', !pasa);
+      if (!pasa) continue;
+      // Si la página alterna colores con clases odd/even, se reparten de nuevo
+      if (tr.classList.contains('odd') || tr.classList.contains('even')) {
+        tr.classList.toggle('odd', visibles % 2 === 0);
+        tr.classList.toggle('even', visibles % 2 === 1);
+      }
+      visibles++;
+      suma += total;
+    }
+    poner(barra.querySelector('.tm-cuenta'), `${visibles} de ${t.filas.length} · ${pesos(suma)}`);
+    poner(barra.querySelector('.tm-aviso'), sinEnlace
+      ? `${sinEnlace} OT sin enlace: no encontré la dirección de las OT en la tabla "Pedidos con OTST" de esta página.` : '');
+  }
+
+  // La página puede cargar o cambiar las tablas después de abrir
+  let espera = null;
+  const observador = new MutationObserver((muts) => {
+    if (muts.every((m) => barra.contains(m.target) || m.target.closest?.('#tm-panel-pedidos, #tm-modal'))) return;
+    clearTimeout(espera); espera = setTimeout(aplicar, 300);
+  });
+  observador.observe(document.body, { childList: true, subtree: true });
+  espera = setTimeout(aplicar, 300);
+})();
+} catch (e) { console.error('[Cotizaciones]', e); }
