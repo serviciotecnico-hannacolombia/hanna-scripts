@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cola de Llamadas Sync - Hanna Colombia
 // @namespace    https://intranet.hannacolombia.com/
-// @version      0.9.1
+// @version      0.10.0
 // @description  Conecta la intranet con la app de Servicio Técnico (módulo Llamadas). En el Libro de Trabajo: envía la lista "Esperando Llamada Seguimiento Diagnóstico" completa (y la relee cada 10 min con cualquier pestaña de la intranet abierta; si tu Libro está en «Sólo items de hoy», pide «Todos los items» y lo deja como estaba). En el formulario "Llamada de Seguimiento Diagnóstico": fecha sugerida con la carga real del equipo, calendario con festivos, mensajes rápidos compartidos, avisos de prioritaria y de quién está llamando, llamada agrupada por cliente, avisos de la cotización en SGV (cerrada o con seguimiento del asesor), resultado de la llamada al reprogramar (contestó, no contesta, buzón o gestionado por otro; con aviso de intentos seguidos sin respuesta y reintento al siguiente día hábil) y registro de la llamada en la bitácora al dar Continuar. Lee las «Acciones sobre cotización en SGV» de cada OTST (al abrirla y en segundo plano). Módulo Diagnósticos: cada 10 min lee la lista de OTST en «Diagnóstico» y «Regularización de Morosidad» (deja el filtro de la lista como estaba) y las fichas de esas OTST (equipos y fecha real del diagnóstico). Nunca presiona Continuar por ti (salvo el cierre automático del grupo, si lo activas en la app). En el reporte "Facturación Servicio Técnico In-situ": envía la facturación del mes a Indicadores (y la relee cada 15 min).
 // @author       Servicio Técnico Hanna Colombia
 // @match        https://intranet.hannacolombia.com/*
@@ -29,7 +29,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.9.1';
+  const VERSION = '0.10.0';
   const ENDPOINT = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/llamadas-sync';
   const ENDPOINT_DIAG = 'https://mmawukdxoryswwnjhydl.supabase.co/functions/v1/diagnosticos-sync';
   const URL_LIBRO = '/stecnico/libro_trabajo';
@@ -975,11 +975,6 @@
       #hll-res .r-racha { margin-top: 7px; font-size: 12.5px; color: #7a5a00; }
       #hll-res .r-racha.amarillo { color: #8a6100; font-weight: 700; }
       #hll-res .r-racha.rojo { color: #c0392b; font-weight: 700; }
-      #hll-res .r-op { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 7px; font-size: 12.5px; font-weight: 400; cursor: pointer; }
-      #hll-res .r-op input[type=checkbox] { margin: 0; width: auto; }
-      #hll-caso { margin-top: 10px; padding-top: 9px; border-top: 1px dashed #c8d6e8; }
-      #hll-caso input[type=date], #hll-caso input[type=text] { border: 1px solid #b7cbe3; border-radius: 6px; padding: 5px 8px; font-size: 12.5px; max-width: 100%; box-sizing: border-box; }
-      #hll-caso input[type=text] { width: 420px; }
       #hll-res .r-falta { margin-top: 6px; color: #c0392b; font-weight: 700; }
       #hll-res .r-falta:empty { display: none; }
       #hll-cal .c-atajo.rei { background: #fff4e5; border-color: #f0b46a; color: #8a4b00; font-weight: 700; }
@@ -1274,7 +1269,6 @@
     ['no_contesta', '📵 No contesta', 'Se llamó y nadie contestó'],
     ['buzon', '📭 Buzón / apagado / número errado', 'Entra a buzón, está apagado o el número no sirve'],
     ['mensaje', '✉️ Mensaje enviado', 'No se llamó: se le escribió por WhatsApp o correo. No cuenta como llamada'],
-    ['respondio_mensaje', '✉️ Respondió por escrito', 'El cliente contestó por WhatsApp o correo. No cuenta como llamada'],
     ['sin_llamada', '↪ Gestionado por otro', 'No se llamó: lo gestionó otra persona (p. ej. el comercial). No cuenta como llamada'],
   ];
   const SIN_RESPUESTA = ['no_contesta', 'buzon'];
@@ -1320,85 +1314,19 @@
     asegurarCalendario(select);
   }
 
-  // ── Mensaje escrito y caso de la OTST (docs/primer-contacto-despachos.md) ──
-  // Cotización pide la fecha de programación; devolución y garantía, la dirección y la
-  // aprobación del despacho. El caso es obligatorio cuando el cliente respondió; sus
-  // datos no, porque puede que el cliente todavía no los tenga.
-  const RESPONDIO = ['contesto', 'respondio_mensaje'];
-  const CASOS = [['cotizacion', 'Cotización'], ['devolucion', 'Devolución'], ['garantia', 'Garantía']];
-  const caso = { tipo: null, garantia_negada: false, direccion: '', aprobado: false };
-  let mensajeEscrito = null;     // null = sin tocar: se deduce del texto de la observación
-  const dejoMensaje = (area) => (mensajeEscrito !== null ? mensajeEscrito
-    : /(deja|dej[oó]|env[ií]a|envi[oó]) (un )?(mensaje|correo|whatsapp)/i.test(area ? area.value : ''));
-
-  function casilla(txt, marcada, alCambiar) {
-    const l = document.createElement('label'); l.className = 'r-op';
-    const c = document.createElement('input'); c.type = 'checkbox'; c.checked = marcada;
-    c.addEventListener('change', () => alCambiar(c.checked));
-    l.append(c, txt);
-    return l;
-  }
-
-  function dibujarMensajeYCaso(caja, select) {
-    const area = areaObservacion(select);
-    const redibujar = () => dibujarResultado(select);
-    if (!esEfectivo(select) && SIN_RESPUESTA.includes(resultado)) {
-      caja.appendChild(casilla('También le dejé un mensaje escrito (WhatsApp o correo)', dejoMensaje(area), (v) => { mensajeEscrito = v; }));
-    }
-    const motivo = ctx && ctx.exige_llamada ? 'Es un titulador o un IRIS' : caso.garantia_negada ? 'La garantía fue negada' : '';
-    if (motivo && !esEfectivo(select) && (resultado === 'mensaje' || resultado === 'respondio_mensaje')) {
-      const r = document.createElement('div'); r.className = 'r-racha rojo';
-      r.textContent = `📞 ${motivo}: el primer contacto debe ser una llamada. El mensaje queda registrado, pero falta llamar.`;
-      caja.appendChild(r);
-    }
-    const efectivo = esEfectivo(select);
-    if (!efectivo && (!resultado || resultado === 'sin_llamada')) return;
-    const bloque = document.createElement('div'); bloque.id = 'hll-caso';
-    const tit = document.createElement('div'); tit.className = 'r-tit'; tit.textContent = '¿Qué caso es? ';
-    const peq = document.createElement('small'); peq.textContent = efectivo || RESPONDIO.includes(resultado) ? '(obligatorio para continuar)' : '(opcional)';
-    tit.appendChild(peq);
-    const fila = document.createElement('div'); fila.className = 'r-btns';
-    CASOS.forEach(([v, txt]) => {
-      const b = document.createElement('button'); b.type = 'button'; b.textContent = txt;
-      b.className = 'r-btn' + (caso.tipo === v ? ' sel' : '');
-      b.addEventListener('click', () => { caso.tipo = caso.tipo === v ? null : v; redibujar(); });
-      fila.appendChild(b);
-    });
-    bloque.append(tit, fila, casilla('La garantía fue negada (exige llamada)', caso.garantia_negada, (v) => { caso.garantia_negada = v; redibujar(); }));
-    const campo = (etiqueta, dato) => {
-      const l = document.createElement('label'); l.className = 'r-op';
-      const i = document.createElement('input'); i.type = 'text'; i.value = caso[dato]; i.maxLength = 300;
-      i.addEventListener('input', () => { caso[dato] = i.value; });
-      l.append(etiqueta, i); bloque.appendChild(l);
-    };
-    if (caso.tipo === 'devolucion' || caso.tipo === 'garantia') {
-      campo('Dirección de despacho', 'direccion');
-      bloque.appendChild(casilla('El cliente aprobó el despacho', caso.aprobado, (v) => { caso.aprobado = v; }));
-    }
-    caja.appendChild(bloque);
-  }
-
-  const datosDelCaso = (area) => {
-    const conDespacho = caso.tipo === 'devolucion' || caso.tipo === 'garantia';
-    return {
-      mensaje_escrito: SIN_RESPUESTA.includes(resultado) && dejoMensaje(area),
-      caso: caso.tipo, garantia_negada: caso.garantia_negada,
-      direccion_despacho: conDespacho ? caso.direccion.trim() || null : null,
-      despacho_aprobado: conDespacho ? caso.aprobado : null,
-    };
+  // Al llamar sin respuesta, si la observación dice que se dejó un mensaje escrito, ese
+  // mensaje cuenta como contacto (docs/primer-contacto-despachos.md). No se pregunta. Un
+  // mensaje en el buzón de voz no es escrito.
+  const dejoMensaje = (t) => {
+    const s = (t || '').replace(RE_ENCABEZADO, '');
+    return /(deja|dej[oóé]|env[ií]a|env[ií]o|envi[oóé]) (un |el )?(mensaje|correo|whatsapp)(?! (de voz|en (el |su )?buz[oó]n))/i.test(s)
+      && !/no (se )?(le )?(deja|dej[oóé]|env[ií]a|envi[oóé]) /i.test(s);
   };
 
   function dibujarResultado(select) {
     const caja = document.getElementById('hll-res');
     if (!caja) return;
     caja.innerHTML = '';
-    // Contacto efectivo: ya se sabe qué pasó, solo se pide el caso
-    if (esEfectivo(select)) {
-      dibujarMensajeYCaso(caja, select);
-      const f = document.createElement('div'); f.className = 'r-falta'; f.id = 'hll-res-falta';
-      caja.appendChild(f);
-      return;
-    }
     const tit = document.createElement('div'); tit.className = 'r-tit';
     tit.textContent = '¿Qué pasó en el contacto? ';
     const req = document.createElement('small'); req.textContent = '(obligatorio para continuar)';
@@ -1432,14 +1360,18 @@
       caja.appendChild(r);
     }
     if (nota.textContent) caja.appendChild(nota);
-    dibujarMensajeYCaso(caja, select);
+    if (resultado === 'mensaje' && ctx && ctx.exige_llamada) {
+      const r = document.createElement('div'); r.className = 'r-racha rojo';
+      r.textContent = '📞 Es un titulador o un IRIS: el mensaje queda registrado, pero falta llamar.';
+      caja.appendChild(r);
+    }
     const falta = document.createElement('div'); falta.className = 'r-falta'; falta.id = 'hll-res-falta';
     caja.appendChild(falta);
   }
 
   function asegurarResultado(select) {
     let caja = document.getElementById('hll-res');
-    if (!pideResultado(select) && !esEfectivo(select)) { if (caja) caja.style.display = 'none'; return; }
+    if (!pideResultado(select)) { if (caja) caja.style.display = 'none'; return; }
     const area = areaObservacion(select);
     if (!caja) {
       caja = document.createElement('div'); caja.id = 'hll-res';
@@ -1456,20 +1388,18 @@
       caja.dataset.estado = '';
     }
     caja.style.display = '';
-    const estado = `${esEfectivo(select)}|${resultado}|${resultadoOrigen}|${ctx ? 'ctx' : ''}`;
+    const estado = `${resultado}|${resultadoOrigen}|${ctx ? 'ctx' : ''}`;
     if (caja.dataset.estado !== estado) { caja.dataset.estado = estado; dibujarResultado(select); }
   }
 
-  // Sin resultado (al reprogramar) o sin caso (si el cliente respondió) no se puede continuar
+  // Sin resultado (solo al reprogramar) no se puede continuar
   function exigirResultado(e, select) {
-    const efectivo = esEfectivo(select);
-    const faltaCaso = (efectivo || RESPONDIO.includes(resultado)) && !caso.tipo;
-    if (efectivo ? !faltaCaso : !pideResultado(select) || (resultado && !faltaCaso)) return;
+    if (!pideResultado(select) || resultado) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     const caja = document.getElementById('hll-res');
     const falta = document.getElementById('hll-res-falta');
-    if (falta) falta.textContent = faltaCaso ? '⚠ Elige qué caso es para poder continuar.' : '⚠ Elige qué pasó en el contacto para poder continuar.';
+    if (falta) falta.textContent = '⚠ Elige qué pasó en el contacto para poder continuar.';
     if (caja) { caja.classList.add('falta'); caja.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
   }
 
@@ -1867,7 +1797,7 @@
       proximo_contacto: fecha ? clave(fecha) : null,
       observacion: area ? area.value : '', contacto: inContacto ? inContacto.value.trim() : '',
       grupo: enGrupo ? enc.seguimiento : null, otsts_grupo: enGrupo ? enc.otsts : [], automatica: false,
-      ...datosDelCaso(area), ...(efectivo ? { mensaje_escrito: false } : {}),
+      mensaje_escrito: !efectivo && SIN_RESPUESTA.includes(resultado) && dejoMensaje(area ? area.value : ''),
     });
     // Llamada agrupada guiada: aviso de las OTST que faltan por registrar
     if (enGrupo) {
